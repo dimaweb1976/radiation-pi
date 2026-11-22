@@ -80,6 +80,18 @@ class ClientTests(unittest.TestCase):
             )
         self.assertEqual(ApiHandler.requests, [])
 
+    def test_temperature_uses_its_own_detector_and_unit(self):
+        config = Config(**{**self.config.__dict__, "temperature_detector_ids": (5,)})
+        message = Measurement(5, "-10.125", datetime.now(timezone.utc), unit="°C")
+        Client(config).send_measurement(message)
+        self.assertEqual(ApiHandler.requests[0][2]["unit"], "°C")
+        self.assertEqual(ApiHandler.requests[0][2]["value"], -10.125)
+        with self.assertRaisesRegex(ValueError, "unit"):
+            Client(config).send_measurement(
+                Measurement(5, "1.0", datetime.now(timezone.utc)))
+        with self.assertRaises(ValueError):
+            Measurement(5, "126", datetime.now(timezone.utc), unit="°C")
+
     def test_heartbeat_with_optional_metrics(self):
         message = Heartbeat(cpu_temp="42.5", free_disk_gb="16", memory_percent="38")
         Client(self.config).send_heartbeat(message)
@@ -142,6 +154,19 @@ class ConfigTests(unittest.TestCase):
         with patch.dict("os.environ", {}, clear=True):
             with self.assertRaisesRegex(ValueError, "RADIATION_PI_TOKEN"):
                 load_config(self.path)
+
+    def test_temperature_only_config_and_overlapping_ids(self):
+        text = self.path.read_text(encoding="utf-8")
+        text = text.replace('detector_ids = [4]',
+                            'detector_ids = []\ntemperature_detector_ids = [5]')
+        self.path.write_text(text, encoding="utf-8")
+        loaded = load_config(self.path, token="example-secret")
+        self.assertEqual(loaded.temperature_detector_ids, (5,))
+        self.assertEqual(loaded.detector_ids, ())
+        self.path.write_text(text.replace('detector_ids = []', 'detector_ids = [5]'),
+                             encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "distinct"):
+            load_config(self.path, token="example-secret")
 
 
 if __name__ == "__main__":

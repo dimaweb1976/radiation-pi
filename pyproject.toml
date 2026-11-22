@@ -7,7 +7,7 @@ name = "radiation-pi"
 version = "0.1.0"
 description = "Raspberry Pi client for Radiation Monitor"
 requires-python = ">=3.11"
-dependencies = []
+dependencies = ["tzdata; platform_system == 'Windows'"]
 
 [project.scripts]
 radiation-pi = "radiation_pi.cli:main"

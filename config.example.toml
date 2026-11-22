@@ -4,6 +4,8 @@
 server_url = "http://127.0.0.1:8080"
 station_id = 1
 detector_ids = [4]
+# Optional: IDs of server detectors with type = "Temperature".
+# temperature_detector_ids = [5]
 unit = "uSv/h"
 measurement_interval_seconds = 5
 heartbeat_interval_seconds = 30

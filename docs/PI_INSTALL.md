@@ -16,7 +16,7 @@ python3 -m venv .venv
 sudo install -m 0640 -o root -g radiation-pi config.example.toml /etc/radiation-pi/config.toml
 ```
 
-Edit `/etc/radiation-pi/config.toml`: set the station's HTTPS URL, its assigned station and detector IDs, and `outbox_path = "/var/lib/radiation-pi/outbox.sqlite3"`. Never point the emulator at the operational station. The configured device token must belong to this station only.
+Edit `/etc/radiation-pi/config.toml`: set the station's HTTPS URL, its assigned station and detector IDs, and `outbox_path = "/var/lib/radiation-pi/outbox.sqlite3"`. Never point the emulator at the operational station. The configured device token must belong to this station only. For the isolated Windows test server, use the separate [SSH tunnel procedure](PI_EMULATOR_TEST.md); its loopback HTTP URL is valid only while that tunnel is open.
 
 Create `/etc/radiation-pi/device.env` with one line, `RADIATION_PI_TOKEN=<this-station-token>`, then restrict it:
 

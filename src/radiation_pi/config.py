@@ -20,11 +20,12 @@ class Config:
     request_timeout_seconds: float
     outbox_path: Path
     token: str
+    temperature_detector_ids: tuple[int, ...] = ()
 
     def __repr__(self) -> str:
         return (
             f"Config(server_url={self.server_url!r}, station_id={self.station_id!r}, "
-            f"detector_ids={self.detector_ids!r}, unit={self.unit!r}, "
+            f"detector_ids={self.detector_ids!r}, temperature_detector_ids={self.temperature_detector_ids!r}, unit={self.unit!r}, "
             "token=<redacted>)"
         )
 
@@ -36,7 +37,7 @@ def load_config(path: str | Path, *, token: str | None = None) -> Config:
     if not isinstance(raw, dict):
         raise ValueError("configuration must be a TOML table")
     allowed = {
-        "server_url", "station_id", "detector_ids", "unit",
+        "server_url", "station_id", "detector_ids", "temperature_detector_ids", "unit",
         "measurement_interval_seconds", "heartbeat_interval_seconds",
         "request_timeout_seconds", "outbox_path",
     }
@@ -57,10 +58,17 @@ def load_config(path: str | Path, *, token: str | None = None) -> Config:
 
     station_id = _positive_int(raw, "station_id")
     detector_ids = raw.get("detector_ids")
-    if (not isinstance(detector_ids, list) or not detector_ids
-            or any(type(item) is not int or item <= 0 for item in detector_ids)
-            or len(set(detector_ids)) != len(detector_ids)):
-        raise ValueError("detector_ids must be a nonempty list of unique positive integers")
+    temperature_detector_ids = raw.get("temperature_detector_ids", [])
+    for name, ids in (("detector_ids", detector_ids),
+                      ("temperature_detector_ids", temperature_detector_ids)):
+        if (not isinstance(ids, list)
+                or any(type(item) is not int or item <= 0 for item in ids)
+                or len(set(ids)) != len(ids)):
+            raise ValueError(f"{name} must be a list of unique positive integers")
+    if not detector_ids and not temperature_detector_ids:
+        raise ValueError("at least one detector must be configured")
+    if set(detector_ids) & set(temperature_detector_ids):
+        raise ValueError("dose-rate and temperature detector IDs must be distinct")
     unit = _string(raw, "unit")
     if unit != "uSv/h":
         raise ValueError("the server currently supports only uSv/h")
@@ -80,6 +88,7 @@ def load_config(path: str | Path, *, token: str | None = None) -> Config:
         request_timeout_seconds=_positive_number(raw, "request_timeout_seconds"),
         outbox_path=path.parent / _string(raw, "outbox_path"),
         token=supplied_token,
+        temperature_detector_ids=tuple(temperature_detector_ids),
     )
 
 

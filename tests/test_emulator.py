@@ -5,12 +5,14 @@ import tempfile
 import unittest
 from decimal import Decimal
 from pathlib import Path
+from unittest.mock import patch
 
 from radiation_pi.cli import main
 from radiation_pi.client import DeliveryError
 from radiation_pi.config import Config
-from radiation_pi.emulator import DoseRateEmulator, SensorReadError
+from radiation_pi.emulator import DoseRateEmulator, SensorReadError, TemperatureEmulator
 from radiation_pi.runner import SimulatorRunner
+from radiation_pi.sensor import AutoTemperatureSensor
 
 
 class FakeClock:
@@ -50,6 +52,25 @@ class FakeClient:
 
 
 class EmulatorTests(unittest.TestCase):
+    def test_ds18b20_autodetection_and_fallback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            sensor = AutoTemperatureSensor(5, devices_path=root, seed=7)
+            self.assertTrue(Decimal("18") <= sensor.read() <= Decimal("30"))
+            self.assertEqual(sensor.source, "EMULATOR")
+            device = root / "28-0b257595b827"
+            device.mkdir()
+            reading = device / "w1_slave"
+            reading.write_text("5d 01 : crc=94 YES\n5d 01 t=21812\n", encoding="ascii")
+            self.assertEqual(sensor.read(), Decimal("21.812"))
+            self.assertEqual(sensor.source, "SENSOR")
+            reading.write_text("5d 01 : crc=00 NO\n5d 01 t=21812\n", encoding="ascii")
+            self.assertTrue(Decimal("18") <= sensor.read() <= Decimal("30"))
+            self.assertEqual(sensor.source, "EMULATOR")
+            reading.write_text("5d 01 : crc=94 YES\n5d 01 t=22000\n", encoding="ascii")
+            self.assertEqual(sensor.read(), Decimal("22.000"))
+            self.assertEqual(sensor.source, "SENSOR")
+
     def test_reproducible_normal_spike_and_failure(self):
         first = DoseRateEmulator(4, seed=7, spike_every=3, failure_every=2)
         second = DoseRateEmulator(4, seed=7, spike_every=3, failure_every=2)
@@ -73,6 +94,21 @@ class EmulatorTests(unittest.TestCase):
         self.assertEqual(sensor.read(), Decimal("1.200"))
         self.assertLess(sensor.read(), Decimal("0.5"))
 
+    def test_temperature_emulator_and_mixed_runner(self):
+        sensor = TemperatureEmulator(5, seed=7, failure_every=2)
+        self.assertTrue(Decimal("18") <= sensor.read() <= Decimal("30"))
+        with self.assertRaises(SensorReadError):
+            sensor.read()
+        mixed = Config(**{**config().__dict__, "temperature_detector_ids": (5,)})
+        clock = FakeClock()
+        events = []
+        SimulatorRunner(mixed, client=None, emit=events.append,
+                        clock=clock.monotonic, sleep=clock.sleep).run(samples=1)
+        readings = [event["payload"] for event in events if event.get("kind") == "measurement"]
+        self.assertEqual({row["unit"] for row in readings}, {"uSv/h", "°C"})
+        self.assertEqual({row["detectorId"] for row in readings}, {4, 5})
+        self.assertEqual({row["source"] for row in readings}, {"EMULATOR"})
+
     def test_heartbeat_continues_after_sensor_and_delivery_failures(self):
         clock = FakeClock()
         client = FakeClient()
@@ -87,6 +123,22 @@ class EmulatorTests(unittest.TestCase):
         self.assertEqual([event["event"] for event in events].count("delivery_error"), 2)
         self.assertEqual([event["event"] for event in events].count("sent"), 4)
         self.assertEqual(clock.now, 10.0)
+
+    def test_continuous_run_sends_heartbeats_until_interrupted(self):
+        clock = FakeClock()
+        events = []
+
+        def stop_after_16_seconds(seconds):
+            clock.sleep(seconds)
+            if clock.now >= 16:
+                raise KeyboardInterrupt
+
+        runner = SimulatorRunner(config(), client=None, emit=events.append,
+                                 clock=clock.monotonic, sleep=stop_after_16_seconds)
+        with self.assertRaises(KeyboardInterrupt):
+            runner.run(samples=None)
+        self.assertEqual(sum(event.get("kind") == "measurement" for event in events), 4)
+        self.assertEqual(sum(event.get("kind") == "heartbeat" for event in events), 6)
 
     def test_cli_dry_run_needs_no_token_and_does_not_send(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -106,6 +158,22 @@ class EmulatorTests(unittest.TestCase):
             self.assertEqual([event["kind"] for event in events], ["heartbeat", "measurement"])
             self.assertEqual(events[1]["payload"]["value"], 1.2)
             self.assertEqual(events[1]["payload"]["detectorId"], 4)
+
+    def test_cli_forever_stops_cleanly_on_ctrl_c(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.toml"
+            path.write_text(
+                'server_url="http://127.0.0.1:8080"\n'
+                'station_id=1\ndetector_ids=[4]\nunit="uSv/h"\n'
+                'measurement_interval_seconds=5\nheartbeat_interval_seconds=30\n'
+                'request_timeout_seconds=1\noutbox_path="data/outbox.sqlite3"\n',
+                encoding="utf-8",
+            )
+            with patch("radiation_pi.cli.SimulatorRunner.run", side_effect=KeyboardInterrupt) as run:
+                with contextlib.redirect_stderr(io.StringIO()):
+                    result = main(["--config", str(path), "simulate", "--forever"])
+            self.assertEqual(result, 0)
+            run.assert_called_once_with(samples=None)
 
     def test_custom_sensor_uses_same_runner_and_is_validated(self):
         class FixedSensor:

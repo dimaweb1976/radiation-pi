@@ -1,6 +1,6 @@
 # radiation-pi
 
-Python client for one radiation monitoring station. Stage 5 adds a replaceable `Sensor` interface, a server integration suite using an isolated test database, and installation instructions for Raspberry Pi. Physical detector drivers require the actual hardware.
+Python client for one radiation monitoring station. It supports dose-rate and DS18B20 temperature emulation, a replaceable `Sensor` interface, an isolated server integration suite, and installation instructions for Raspberry Pi. Reading a physical DS18B20 still requires a hardware adapter.
 
 ## Identity
 
@@ -13,7 +13,7 @@ Initial local mappings in the current server database:
 | Riga-Lab-01 | 1 | 4 (DoseRate-01) |
 | Liepaja-Post-01 | 2 | 3 (Gamma-01) |
 
-AirTrack-01 (ID 1) and WaterTrack-01 (ID 2) are excluded until their physical quantities, units and thresholds are defined. The current server accepts only `uSv/h`.
+AirTrack-01 (ID 1) and WaterTrack-01 (ID 2) are excluded until their physical quantities, units and thresholds are defined. Temperature detectors must be created on the server with `type = "Temperature"`; their measurements use `°C`. The existing dose-rate detectors continue using `uSv/h`.
 
 ## Requirements and setup
 
@@ -32,12 +32,19 @@ $env:RADIATION_PI_TOKEN = '<test-device-token-for-this-station>'
 
 The token comes from the test server's `RADIATION_DEVICE_TOKENS` entry for this station. Do not copy the server's `.env.local.ps1`: it contains administrator, database and other stations' credentials. `config.local.toml` is ignored by Git. An actual Pi must use an HTTPS server URL; plain HTTP is accepted only on loopback for local development.
 
+To use a DS18B20 alongside a dose-rate detector, add `temperature_detector_ids = [<server detector ID>]` to the local TOML configuration. These IDs must be distinct from `detector_ids`. For a temperature-only station, set `detector_ids = []`. On Pi, `simulate` checks the 1-Wire bus on every temperature reading: a valid DS18B20 is marked `SENSOR`; if it is absent or has an invalid reading, the 18–30 °C fallback is marked `EMULATOR`. Dose-rate readings remain emulated. The Spring Boot dashboard and Pi monitor show the source for every new measurement; older records without a source say "Не указан". For more than one temperature detector, devices are assigned in sorted 1-Wire address order to the configured detector IDs; keep that order stable when adding probes.
+
+On Pi, enable GPIO4 1-Wire now and after reboot with `sudo sh scripts/enable-onewire.sh`. The script checks for an existing overlay and avoids a duplicate config line. Check `ls /sys/bus/w1/devices/28-*` and `cat /sys/bus/w1/devices/28-*/w1_slave` before starting the client. `YES` and `t=21812` mean a valid 21.812 °C reading.
+
+For direct Raspberry Pi → Windows HTTPS testing and the public read-only Pi web monitor, follow [the LAN HTTPS and public monitor guide](docs/LAN_HTTPS_PUBLIC_MONITOR.md). The monitor listens only on Pi loopback; Tailscale Funnel supplies a public HTTPS address without exposing the Spring Boot port on the router.
+
 ## Manual sends
 
 These commands write data to the configured server, so check the URL and token first:
 
 ```powershell
 .\.venv\Scripts\radiation-pi.exe --config config.local.toml send-measurement --detector-id 4 --value 0.546
+.\.venv\Scripts\radiation-pi.exe --config config.local.toml send-measurement --detector-id 5 --value 22.375 --unit '°C'
 .\.venv\Scripts\radiation-pi.exe --config config.local.toml send-heartbeat --cpu-temp 42.0 --free-disk-gb 16 --memory-percent 38
 ```
 
@@ -47,7 +54,7 @@ If a manual send is queued, use `outbox-flush` to retry it. Running the original
 
 ## Local emulator
 
-The emulator reads each configured dose-rate detector every `measurement_interval_seconds` and sends an independent simulated station heartbeat every `heartbeat_interval_seconds`. Its default is a local dry run: it prints JSON events, needs no token, and makes no HTTP requests.
+The emulator reads each configured dose-rate and temperature detector every `measurement_interval_seconds` and sends an independent simulated station heartbeat every `heartbeat_interval_seconds`. Its default is a local dry run: it prints JSON events, needs no token, and makes no HTTP requests.
 
 ```powershell
 .\.venv\Scripts\radiation-pi.exe --config config.example.toml simulate --samples 10 --seed 7
@@ -62,6 +69,8 @@ To write to an **isolated test server**, configure its URL, detector IDs and dev
 $env:RADIATION_PI_TOKEN = '<test-device-token-for-this-station>'
 .\.venv\Scripts\radiation-pi.exe --config config.local.toml simulate --samples 10 --seed 7 --send
 ```
+
+For a station that should remain online during a test, run `simulate --forever --send` and stop it with Ctrl+C. Keep the server and network tunnel running too. A finite `--samples` run stops sending heartbeats when it ends; the server then marks the station `WARNING` after 60 seconds and `OFFLINE` after 300 seconds, while retaining its readings.
 
 Each attempted send is reported. With `--send`, generated messages use the same outbox as manual sends. A dry run does not create or use an outbox. Use only an isolated test server for emulator writes.
 
@@ -101,3 +110,5 @@ The tests use a local HTTP server or fake clock and never write to PostgreSQL. S
 The opt-in [server integration suite](docs/INTEGRATION_TEST.md) starts Spring Boot against an isolated H2 database and checks the full HTTP path. [Pi installation instructions](docs/PI_INSTALL.md) and systemd outbox timer files are prepared for when a device is available. The sensor adapter contract is in `src/radiation_pi/sensor.py`.
 
 For a manual end-to-end run of the server and Python emulators, follow [the local test-run sequence](docs/TEST_RUN.md). It creates disposable station and detector fixtures in H2 and checks measurements, heartbeats and threshold events.
+
+To run the same emulators **on the Raspberry Pi** while keeping the test server on Windows loopback, follow [the Pi emulator test sequence](docs/PI_EMULATOR_TEST.md). It uses an SSH reverse tunnel and the separate `config.pi-tunnel.example.toml` configuration.

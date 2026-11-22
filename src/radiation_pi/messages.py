@@ -8,15 +8,16 @@ from decimal import Decimal, InvalidOperation
 from uuid import uuid4
 
 
-def _decimal(value: Decimal | str | int, name: str, maximum: Decimal) -> Decimal:
+def _decimal(value: Decimal | str | int, name: str, maximum: Decimal,
+             minimum: Decimal = Decimal("0")) -> Decimal:
     if isinstance(value, bool) or isinstance(value, float):
         raise ValueError(f"{name} must be a decimal string, integer or Decimal")
     try:
         result = Decimal(value)
     except (InvalidOperation, TypeError, ValueError) as error:
         raise ValueError(f"{name} must be a decimal") from error
-    if not result.is_finite() or not 0 <= result <= maximum or result.as_tuple().exponent < -3:
-        raise ValueError(f"{name} must be nonnegative, at most {maximum}, with up to 3 decimal places")
+    if not result.is_finite() or not minimum <= result <= maximum or result.as_tuple().exponent < -3:
+        raise ValueError(f"{name} must be between {minimum} and {maximum}, with up to 3 decimal places")
     return result
 
 
@@ -27,26 +28,34 @@ class Measurement:
     measured_at: datetime
     message_id: str = field(default_factory=lambda: str(uuid4()))
     unit: str = "uSv/h"
+    source: str | None = None
 
     def __post_init__(self) -> None:
         if type(self.detector_id) is not int or self.detector_id <= 0:
             raise ValueError("detector_id must be a positive integer")
-        object.__setattr__(self, "value", _decimal(self.value, "value", Decimal("999999999.999")))
-        if self.unit != "uSv/h":
-            raise ValueError("unit must be uSv/h")
+        if self.unit not in {"uSv/h", "°C"}:
+            raise ValueError("unit must be uSv/h or °C")
+        if self.source is not None and self.source not in {"SENSOR", "EMULATOR"}:
+            raise ValueError("source must be SENSOR or EMULATOR")
+        maximum = Decimal("125") if self.unit == "°C" else Decimal("999999999.999")
+        minimum = Decimal("-55") if self.unit == "°C" else Decimal("0")
+        object.__setattr__(self, "value", _decimal(self.value, "value", maximum, minimum))
         if self.measured_at.tzinfo is None or self.measured_at.utcoffset() is None:
             raise ValueError("measured_at must be timezone aware")
         if not self.message_id or len(self.message_id) > 100:
             raise ValueError("message_id must have 1 to 100 characters")
 
     def payload(self) -> dict:
-        return {
+        payload = {
             "detectorId": self.detector_id,
             "value": self.value,
             "unit": self.unit,
             "messageId": self.message_id,
             "measuredAt": self.measured_at.astimezone(timezone.utc).isoformat().replace("+00:00", "Z"),
         }
+        if self.source is not None:
+            payload["source"] = self.source
+        return payload
 
 
 @dataclass(frozen=True)

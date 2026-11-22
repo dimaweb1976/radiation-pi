@@ -12,6 +12,7 @@ from .client import Client, DeliveryError
 from .config import load_config
 from .delivery import OutboxSender
 from .messages import Heartbeat, Measurement
+from .monitor import serve
 from .outbox import Outbox
 from .runner import SimulatorRunner
 
@@ -23,14 +24,17 @@ def main(argv: list[str] | None = None) -> int:
     actions.add_parser("check-config")
     measurement = actions.add_parser("send-measurement")
     measurement.add_argument("--detector-id", type=int, required=True)
-    measurement.add_argument("--value", required=True, help="Decimal dose rate in uSv/h")
+    measurement.add_argument("--value", required=True, help="Decimal measurement value")
+    measurement.add_argument("--unit", choices=("uSv/h", "°C"), default="uSv/h")
     heartbeat = actions.add_parser("send-heartbeat")
     heartbeat.add_argument("--cpu-temp")
     heartbeat.add_argument("--free-disk-gb")
     heartbeat.add_argument("--memory-percent")
-    simulator = actions.add_parser("simulate", help="Run local dose-rate emulators")
+    simulator = actions.add_parser("simulate", help="Run local dose-rate and temperature emulators")
     simulator.add_argument("--samples", type=int, default=10,
                            help="Measurement cycles per detector (default: 10)")
+    simulator.add_argument("--forever", action="store_true",
+                           help="Keep sending measurements and heartbeats until Ctrl+C")
     simulator.add_argument("--seed", type=int, default=1)
     simulator.add_argument("--warning-every", type=int, default=0,
                            help="Generate 0.600 uSv/h every Nth read; 0 disables")
@@ -40,6 +44,8 @@ def main(argv: list[str] | None = None) -> int:
                            help="Fail every Nth sensor read; 0 disables")
     simulator.add_argument("--send", action="store_true",
                            help="Actually POST to the configured server; default is local dry run")
+    monitor = actions.add_parser("monitor", help="Serve a read-only station monitor on Pi loopback")
+    monitor.add_argument("--port", type=int, default=8765)
     actions.add_parser("outbox-status", help="Show queued and blocked messages")
     flush = actions.add_parser("outbox-flush", help="Retry due messages in FIFO order")
     flush.add_argument("--limit", type=int, default=100)
@@ -49,12 +55,18 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         # A dry run never uses a real device token and never opens a connection.
-        local_only = args.action in {"outbox-status", "outbox-retry"} or (
+        local_only = args.action in {"outbox-status", "outbox-retry", "monitor"} or (
             args.action == "simulate" and not args.send
         )
         config = load_config(args.config, token="local-only" if local_only else None)
         if args.action == "check-config":
-            print(f"Configuration valid for station {config.station_id}, detectors {config.detector_ids}")
+            print(f"Configuration valid for station {config.station_id}, dose-rate detectors {config.detector_ids}, temperature detectors {config.temperature_detector_ids}")
+            return 0
+        if args.action == "monitor":
+            try:
+                serve(config, port=args.port)
+            except KeyboardInterrupt:
+                print("Monitor stopped by user", file=sys.stderr)
             return 0
         if args.action in {"outbox-status", "outbox-retry", "outbox-flush"}:
             with Outbox(config.outbox_path, station_id=config.station_id,
@@ -90,7 +102,8 @@ def main(argv: list[str] | None = None) -> int:
                     server_url=config.server_url) as outbox:
             sender = OutboxSender(Client(config), outbox)
             if args.action == "send-measurement":
-                message = Measurement(args.detector_id, args.value, datetime.now(timezone.utc))
+                message = Measurement(args.detector_id, args.value, datetime.now(timezone.utc),
+                                      unit=args.unit)
                 result = sender.send_measurement(message)
             else:
                 message = Heartbeat(
@@ -110,10 +123,10 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _run_simulator(args, config, sender) -> int:
-    events = []
+    events = set()
 
     def report(event: dict) -> None:
-        events.append(event["event"])
+        events.add(event["event"])
         print(json.dumps(event, ensure_ascii=False, default=float))
 
     runner = SimulatorRunner(
@@ -123,7 +136,10 @@ def _run_simulator(args, config, sender) -> int:
         spike_every=args.spike_every,
         failure_every=args.failure_every,
     )
-    runner.run(samples=args.samples)
+    try:
+        runner.run(samples=None if args.forever else args.samples)
+    except KeyboardInterrupt:
+        print("Emulator stopped by user", file=sys.stderr)
     if "blocked" in events:
         return 3
     if any(event in {"pending", "retry_scheduled", "delivery_error"} for event in events):

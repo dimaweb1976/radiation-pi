@@ -13,6 +13,7 @@ class SensorReadError(Exception):
 
 
 class DoseRateEmulator:
+    unit = "uSv/h"
     def __init__(self, detector_id: int, *, seed: int = 1, warning_every: int = 0,
                  spike_every: int = 0, failure_every: int = 0):
         if type(detector_id) is not int or detector_id <= 0:
@@ -41,6 +42,27 @@ class DoseRateEmulator:
         # Typical background is around 0.12 uSv/h. Decimal(str(...)) avoids
         # binary float artifacts before rounding to the server's precision.
         value = Decimal(str(self._random.uniform(0.080, 0.180)))
+        return value.quantize(Decimal("0.001"))
+
+
+class TemperatureEmulator:
+    unit = "°C"
+
+    def __init__(self, detector_id: int, *, seed: int = 1, failure_every: int = 0):
+        if type(detector_id) is not int or detector_id <= 0:
+            raise ValueError("detector_id must be positive")
+        if type(failure_every) is not int or failure_every < 0:
+            raise ValueError("failure_every must be a nonnegative integer")
+        self.detector_id = detector_id
+        self.failure_every = failure_every
+        self._random = Random(seed)
+        self._count = 0
+
+    def read(self) -> Decimal:
+        self._count += 1
+        if self.failure_every and self._count % self.failure_every == 0:
+            raise SensorReadError(f"detector {self.detector_id}: simulated read failure")
+        value = Decimal(str(self._random.uniform(18, 30)))
         return value.quantize(Decimal("0.001"))
 
 

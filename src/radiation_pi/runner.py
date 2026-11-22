@@ -10,7 +10,7 @@ from .client import Client, DeliveryError
 from .config import Config
 from .emulator import DoseRateEmulator, HealthEmulator, SensorReadError
 from .messages import Measurement
-from .sensor import Sensor
+from .sensor import AutoTemperatureSensor, Sensor
 
 
 class SimulatorRunner:
@@ -31,21 +31,25 @@ class SimulatorRunner:
                              warning_every=warning_every,
                              spike_every=spike_every, failure_every=failure_every)
             for detector_id in config.detector_ids
+        ] + [
+            AutoTemperatureSensor(detector_id, index=index, seed=seed + detector_id,
+                                  failure_every=failure_every)
+            for index, detector_id in enumerate(config.temperature_detector_ids)
         ]
-        configured = set(config.detector_ids)
+        configured = set(config.detector_ids) | set(config.temperature_detector_ids)
         actual = [sensor.detector_id for sensor in self.sensors]
         if not actual or len(actual) != len(set(actual)) or set(actual) != configured:
             raise ValueError("sensors must match configured detector_ids exactly")
         self.health = HealthEmulator(seed=seed)
 
-    def run(self, *, samples: int) -> None:
-        if type(samples) is not int or samples <= 0:
-            raise ValueError("samples must be a positive integer")
+    def run(self, *, samples: int | None) -> None:
+        if samples is not None and (type(samples) is not int or samples <= 0):
+            raise ValueError("samples must be a positive integer or None")
         next_measurement = self.clock()
         next_heartbeat = next_measurement
         measurement_ticks = 0
 
-        while measurement_ticks < samples:
+        while samples is None or measurement_ticks < samples:
             now = self.clock()
             if now >= next_heartbeat:
                 self._heartbeat()
@@ -57,7 +61,7 @@ class SimulatorRunner:
                 measurement_ticks += 1
                 next_measurement = max(next_measurement + self.config.measurement_interval_seconds,
                                        self.clock() + self.config.measurement_interval_seconds)
-            if measurement_ticks < samples:
+            if samples is None or measurement_ticks < samples:
                 self.sleep(max(0.0, min(next_measurement, next_heartbeat) - self.clock()))
 
     def _measurement(self, sensor: Sensor) -> None:
@@ -67,7 +71,9 @@ class SimulatorRunner:
             self.emit({"event": "sensor_error", "detectorId": sensor.detector_id,
                        "message": str(error)})
             return
-        message = Measurement(sensor.detector_id, value, datetime.now(timezone.utc))
+        message = Measurement(sensor.detector_id, value, datetime.now(timezone.utc),
+                              unit=getattr(sensor, "unit", "uSv/h"),
+                              source=getattr(sensor, "source", "EMULATOR"))
         self._deliver("measurement", message.payload(),
                       lambda: self.client.send_measurement(message))
 

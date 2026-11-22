@@ -27,9 +27,11 @@ class Client:
         return self.send_serialized("measurement", self.serialize_measurement(measurement))
 
     def serialize_measurement(self, measurement: Measurement) -> bytes:
-        if measurement.detector_id not in self.config.detector_ids:
+        expected_unit = ("°C" if measurement.detector_id in self.config.temperature_detector_ids
+                         else self.config.unit if measurement.detector_id in self.config.detector_ids else None)
+        if expected_unit is None:
             raise ValueError("detector_id is not configured for this station")
-        if measurement.unit != self.config.unit:
+        if measurement.unit != expected_unit:
             raise ValueError("measurement unit does not match configuration")
         return _serialize(measurement.payload())
 
