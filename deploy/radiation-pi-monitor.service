@@ -1,0 +1,20 @@
+[Unit]
+Description=Read-only Radiation Pi web monitor
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=radmon
+WorkingDirectory=/home/radmon/radiation-pi
+Environment=SSL_CERT_FILE=/home/radmon/radiation-pi/server.crt
+ExecStart=/home/radmon/radiation-pi/.venv/bin/python -m radiation_pi --config /home/radmon/radiation-pi/config.pi-lan.example.toml monitor --port 8765
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,10 @@
+# Isolated H2 test server. Slower cadence for unattended Pi emulation.
+server_url = "https://192.168.200.105:18443"
+station_id = 1
+detector_ids = [1]
+temperature_detector_ids = [2]
+unit = "uSv/h"
+measurement_interval_seconds = 30
+heartbeat_interval_seconds = 15
+request_timeout_seconds = 5
+outbox_path = "data/pi-lan/outbox.sqlite3"

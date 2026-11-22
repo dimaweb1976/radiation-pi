@@ -1,0 +1,12 @@
+# For scripts/start-test-server.ps1 and scripts/seed-test-server.ps1 only.
+# The Windows SSH reverse tunnel makes this loopback URL reach the isolated H2 server.
+# Never use this test token/configuration with an operational server.
+server_url = "http://127.0.0.1:18081"
+station_id = 1
+detector_ids = [1]
+temperature_detector_ids = [2]
+unit = "uSv/h"
+measurement_interval_seconds = 2
+heartbeat_interval_seconds = 5
+request_timeout_seconds = 5
+outbox_path = "data/pi-tunnel/outbox.sqlite3"

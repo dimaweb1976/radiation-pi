@@ -1,0 +1,128 @@
+"""Small, read-only station monitor served on Pi loopback."""
+
+from __future__ import annotations
+
+import html
+import json
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from urllib.request import urlopen
+from zoneinfo import ZoneInfo
+
+from .config import Config
+
+
+def format_riga_time(value: str | None) -> str:
+    if not value:
+        return "—"
+    try:
+        instant = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if instant.tzinfo is None:
+            return "—"
+        return instant.astimezone(ZoneInfo("Europe/Riga")).strftime("%d.%m.%Y %H:%M:%S")
+    except ValueError:
+        return "—"
+
+
+def station_snapshot(config: Config, *, fetch=None) -> dict:
+    if fetch is None:
+        fetch = _fetch_json
+    stations = fetch(config.server_url + "/api/stations")
+    station = next((row for row in stations if row.get("id") == config.station_id), None)
+    if station is None:
+        raise ValueError("configured station was not found on the server")
+    detectors = [row for row in fetch(config.server_url + "/api/detectors")
+                 if row.get("station", {}).get("id") == config.station_id]
+    ids = {row["id"] for row in detectors}
+    latest = {}
+    for row in fetch(config.server_url + "/api/measurements/latest"):
+        detector_id = row.get("detector", {}).get("id")
+        if detector_id in ids and detector_id not in latest:
+            latest[detector_id] = row
+    heartbeats = fetch(config.server_url + "/api/heartbeat/latest")
+    heartbeat = next((row for row in heartbeats
+                      if row.get("station", {}).get("id") == config.station_id), None)
+    return {"station": station, "detectors": detectors, "latest": latest,
+            "heartbeat": heartbeat}
+
+
+def _fetch_json(url: str) -> list[dict]:
+    with urlopen(url, timeout=5) as response:
+        if response.status != 200:
+            raise ValueError("server returned an unexpected status")
+        payload = response.read(1_000_001)
+    if len(payload) > 1_000_000:
+        raise ValueError("server response is too large")
+    result = json.loads(payload)
+    if not isinstance(result, list):
+        raise ValueError("server returned invalid data")
+    return result
+
+
+def render_page(snapshot: dict) -> bytes:
+    station = snapshot["station"]
+    heartbeat = snapshot["heartbeat"]
+    escape = lambda value: html.escape(str(value if value is not None else "—"))
+    rows = []
+    for detector in snapshot["detectors"]:
+        measurement = snapshot["latest"].get(detector["id"])
+        value = (f'{measurement.get("value")} {measurement.get("unit", "")}'
+                 if measurement else "—")
+        timestamp = format_riga_time(measurement.get("createdAt")) if measurement else "—"
+        source = ({"SENSOR": "Датчик", "EMULATOR": "Эмулятор"}.get(
+            measurement.get("source"), "Не указан") if measurement else "—")
+        rows.append(f"<tr><td>{escape(detector.get('name'))}</td>"
+                    f"<td>{escape(detector.get('type'))}</td>"
+                    f"<td>{escape(value)}</td><td>{escape(source)}</td>"
+                    f"<td>{escape(timestamp)}</td></tr>")
+    status = station.get("status", "UNKNOWN")
+    status_class = "online" if status == "ONLINE" else "offline"
+    health = (f"CPU: {escape(heartbeat.get('cpuTemp'))} °C · "
+              f"Disk: {escape(heartbeat.get('freeDiskGb'))} GB · "
+              f"RAM: {escape(heartbeat.get('memoryPercent'))} %"
+              if heartbeat else "No heartbeat yet")
+    page = f"""<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="refresh" content="10"><title>Radiation Pi — {escape(station.get('name'))}</title>
+<style>body{{font:16px system-ui,sans-serif;max-width:850px;margin:2rem auto;padding:0 1rem;background:#f5f7fa;color:#192536}}
+main{{background:white;padding:1.5rem;border-radius:12px;box-shadow:0 2px 14px #0001}}
+table{{width:100%;border-collapse:collapse}}td,th{{padding:.7rem;text-align:left;border-bottom:1px solid #ddd}}
+.online{{color:#087a36}}.offline{{color:#b52121}}.scroll{{overflow-x:auto}}small{{color:#52606d}}</style></head>
+<body><main><h1>{escape(station.get('name'))}</h1>
+<p>Статус: <strong class="{status_class}">{escape(status)}</strong><br>
+Последняя связь (Рига): {escape(format_riga_time(station.get('lastSeen')))}</p>
+<p>{health}</p><h2>Последние измерения</h2><div class="scroll"><table>
+<thead><tr><th>Датчик</th><th>Тип</th><th>Значение</th><th>Источник</th><th>Время (Рига)</th></tr></thead>
+<tbody>{''.join(rows)}</tbody></table></div>
+<small>Данные центрального сервера. Страница обновляется каждые 10 секунд.</small>
+</main></body></html>"""
+    return page.encode("utf-8")
+
+
+def serve(config: Config, *, port: int = 8765) -> None:
+    if not 1 <= port <= 65535:
+        raise ValueError("port must be between 1 and 65535")
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path != "/":
+                self.send_error(404)
+                return
+            try:
+                body = render_page(station_snapshot(config))
+                status = 200
+            except (OSError, ValueError, json.JSONDecodeError):
+                body = b"The monitoring server is temporarily unavailable."
+                status = 503
+            self.send_response(status)
+            self.send_header("Content-Type", "text/html; charset=utf-8" if status == 200 else "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'")
+            self.end_headers()
+            self.wfile.write(body)
+
+    with HTTPServer(("127.0.0.1", port), Handler) as server:
+        print(f"Pi monitor: http://127.0.0.1:{port}/", flush=True)
+        server.serve_forever()

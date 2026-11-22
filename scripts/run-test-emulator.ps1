@@ -19,6 +19,8 @@ if (-not $configText.Contains('server_url = "http://127.0.0.1:18081"')) {
 $baseUrl = 'http://127.0.0.1:18081'
 $measurementsBefore = Invoke-RestMethod -Uri "$baseUrl/api/measurements" -TimeoutSec 5
 $heartbeatsBefore = Invoke-RestMethod -Uri "$baseUrl/api/heartbeat" -TimeoutSec 5
+$lastMeasurementId = (@($measurementsBefore | Measure-Object -Property id -Maximum)[0].Maximum)
+$lastHeartbeatId = (@($heartbeatsBefore | Measure-Object -Property id -Maximum)[0].Maximum)
 $eventIdsBefore = @(Invoke-RestMethod -Uri "$baseUrl/api/events" -TimeoutSec 5 |
     ForEach-Object { $_.id })
 
@@ -51,12 +53,22 @@ try {
 $measurements = Invoke-RestMethod -Uri "$baseUrl/api/measurements" -TimeoutSec 5
 $heartbeats = Invoke-RestMethod -Uri "$baseUrl/api/heartbeat" -TimeoutSec 5
 $events = Invoke-RestMethod -Uri "$baseUrl/api/events" -TimeoutSec 5
-$newMeasurements = $measurements.Count - $measurementsBefore.Count
-$newHeartbeats = $heartbeats.Count - $heartbeatsBefore.Count
+$newRows = @($measurements | Where-Object { $_.id -gt $lastMeasurementId })
+$newMeasurements = $newRows.Count
+$temperatureRows = @($newRows | Where-Object { $_.unit -eq '°C' })
+$radiationRows = @($newRows | Where-Object { $_.unit -eq 'uSv/h' })
+$newHeartbeats = @($heartbeats | Where-Object { $_.id -gt $lastHeartbeatId }).Count
 $newEventTypes = @($events | Where-Object { $_.id -notin $eventIdsBefore } |
     ForEach-Object { $_.eventType })
-if ($newMeasurements -ne 8) {
-    throw "Expected 8 new measurements after 2 simulated read failures, got $newMeasurements."
+if (@($events | Where-Object { $_.message -like '*Pi Emulator DS18B20*' -and
+        $_.eventType -like 'RADIATION_*' }).Count -ne 0) {
+    throw 'Temperature readings created radiation events.'
+}
+if ($newMeasurements -ne 16 -or $temperatureRows.Count -ne 8 -or $radiationRows.Count -ne 8) {
+    throw "Expected 8 dose-rate and 8 temperature measurements after simulated read failures, got $($radiationRows.Count) and $($temperatureRows.Count)."
+}
+if (@($temperatureRows | Where-Object { $_.value -lt 18 -or $_.value -gt 30 }).Count -ne 0) {
+    throw 'Temperature emulator produced a value outside 18..30 °C.'
 }
 if ($newHeartbeats -lt 3) {
     throw "Expected at least 3 new heartbeats, got $newHeartbeats."

@@ -1,0 +1,11 @@
+# Isolated Windows H2 test server over verified LAN HTTPS.
+# Change this IP if the Windows LAN address changes; regenerate the certificate too.
+server_url = "https://192.168.200.105:18443"
+station_id = 1
+detector_ids = [1]
+temperature_detector_ids = [2]
+unit = "uSv/h"
+measurement_interval_seconds = 2
+heartbeat_interval_seconds = 5
+request_timeout_seconds = 5
+outbox_path = "data/pi-lan/outbox.sqlite3"
