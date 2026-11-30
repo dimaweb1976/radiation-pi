@@ -24,6 +24,8 @@ if ($publicKey -notmatch '^ssh-ed25519 [A-Za-z0-9+/=]+(?: .*)?$') {
 # Restrict this key to the Windows LAN address and disable unnecessary forwarding.
 $entry = "from=`"$WindowsAddress`",no-agent-forwarding,no-port-forwarding,no-X11-forwarding $publicKey"
 $remote = 'umask 077; mkdir -p ~/.ssh; cat >> ~/.ssh/authorized_keys; chmod 700 ~/.ssh; chmod 600 ~/.ssh/authorized_keys'
+# An expected rejected key must not stop PowerShell before password fallback.
+$ErrorActionPreference = 'Continue'
 $result = & ssh.exe -i $keyPath -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=5 `
     "radmon@$PiAddress" 'printf key-login-ok' 2>$null
 if ($LASTEXITCODE -ne 0 -or $result -ne 'key-login-ok') {
@@ -36,6 +38,7 @@ if ($LASTEXITCODE -ne 0 -or $result -ne 'key-login-ok') {
 if ($LASTEXITCODE -ne 0 -or $result -ne 'key-login-ok') {
     throw 'Public key installed, but passwordless SSH verification failed. Check Pi authorized_keys permissions.'
 }
+$ErrorActionPreference = 'Stop'
 $marker = '# radiation-pi key managed by install-pi-ssh-key.ps1'
 if (-not (Test-Path -LiteralPath $configPath) -or
         -not (Select-String -LiteralPath $configPath -SimpleMatch $marker -Quiet)) {
