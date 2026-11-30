@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,6 +22,7 @@ class Config:
     outbox_path: Path
     token: str
     temperature_detector_ids: tuple[int, ...] = ()
+    temperature_sensor_addresses: tuple[str, ...] = ()
 
     def __repr__(self) -> str:
         return (
@@ -37,7 +39,7 @@ def load_config(path: str | Path, *, token: str | None = None) -> Config:
     if not isinstance(raw, dict):
         raise ValueError("configuration must be a TOML table")
     allowed = {
-        "server_url", "station_id", "detector_ids", "temperature_detector_ids", "unit",
+        "server_url", "station_id", "detector_ids", "temperature_detector_ids", "temperature_sensor_addresses", "unit",
         "measurement_interval_seconds", "heartbeat_interval_seconds",
         "request_timeout_seconds", "outbox_path",
     }
@@ -69,6 +71,14 @@ def load_config(path: str | Path, *, token: str | None = None) -> Config:
         raise ValueError("at least one detector must be configured")
     if set(detector_ids) & set(temperature_detector_ids):
         raise ValueError("dose-rate and temperature detector IDs must be distinct")
+    sensor_addresses = raw.get("temperature_sensor_addresses", [])
+    if (not isinstance(sensor_addresses, list)
+            or any(not isinstance(address, str)
+                   or re.fullmatch(r"28-[0-9a-fA-F]{12}", address) is None
+                   for address in sensor_addresses)
+            or len(set(address.lower() for address in sensor_addresses)) != len(sensor_addresses)
+            or sensor_addresses and len(sensor_addresses) != len(temperature_detector_ids)):
+        raise ValueError("temperature_sensor_addresses must be unique 1-Wire addresses aligned with temperature_detector_ids")
     unit = _string(raw, "unit")
     if unit != "uSv/h":
         raise ValueError("the server currently supports only uSv/h")
@@ -89,6 +99,7 @@ def load_config(path: str | Path, *, token: str | None = None) -> Config:
         outbox_path=path.parent / _string(raw, "outbox_path"),
         token=supplied_token,
         temperature_detector_ids=tuple(temperature_detector_ids),
+        temperature_sensor_addresses=tuple(address.lower() for address in sensor_addresses),
     )
 
 

@@ -33,7 +33,9 @@ class SimulatorRunner:
             for detector_id in config.detector_ids
         ] + [
             AutoTemperatureSensor(detector_id, index=index, seed=seed + detector_id,
-                                  failure_every=failure_every)
+                                  failure_every=failure_every,
+                                  address=(config.temperature_sensor_addresses[index]
+                                           if config.temperature_sensor_addresses else None))
             for index, detector_id in enumerate(config.temperature_detector_ids)
         ]
         configured = set(config.detector_ids) | set(config.temperature_detector_ids)

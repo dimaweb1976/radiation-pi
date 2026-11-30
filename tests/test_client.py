@@ -150,6 +150,20 @@ class ConfigTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "HTTPS"):
             load_config(self.path, token="example-secret")
 
+    def test_temperature_addresses_match_detector_count(self):
+        text = self.path.read_text(encoding="utf-8")
+        text = text.replace('detector_ids = [4]',
+                            'detector_ids = [4]\ntemperature_detector_ids = [6, 7]\n'
+                            'temperature_sensor_addresses = ["28-0b257595b827", "28-0b25758d081d"]')
+        self.path.write_text(text, encoding="utf-8")
+        loaded = load_config(self.path, token="example-secret")
+        self.assertEqual(loaded.temperature_sensor_addresses,
+                         ("28-0b257595b827", "28-0b25758d081d"))
+        self.path.write_text(text.replace('"28-0b25758d081d"', '"28-0b257595b827"'),
+                             encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "unique 1-Wire"):
+            load_config(self.path, token="example-secret")
+
     def test_missing_token_is_rejected(self):
         with patch.dict("os.environ", {}, clear=True):
             with self.assertRaisesRegex(ValueError, "RADIATION_PI_TOKEN"):

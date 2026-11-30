@@ -71,6 +71,25 @@ class EmulatorTests(unittest.TestCase):
             self.assertEqual(sensor.read(), Decimal("22.000"))
             self.assertEqual(sensor.source, "SENSOR")
 
+    def test_explicit_addresses_keep_detector_identity_when_one_probe_disappears(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            first = root / "28-0b25758d081d"
+            second = root / "28-0b257595b827"
+            first.mkdir()
+            second.mkdir()
+            (first / "w1_slave").write_text("aa : crc=aa YES\naa t=18125\n", encoding="ascii")
+            (second / "w1_slave").write_text("bb : crc=bb YES\nbb t=19312\n", encoding="ascii")
+            original = AutoTemperatureSensor(6, address=second.name, devices_path=root)
+            added = AutoTemperatureSensor(7, address=first.name, devices_path=root)
+            self.assertEqual(original.read(), Decimal("19.312"))
+            self.assertEqual(added.read(), Decimal("18.125"))
+            (first / "w1_slave").unlink()
+            self.assertEqual(original.read(), Decimal("19.312"))
+            self.assertEqual(original.source, "SENSOR")
+            self.assertTrue(Decimal("18") <= added.read() <= Decimal("30"))
+            self.assertEqual(added.source, "EMULATOR")
+
     def test_reproducible_normal_spike_and_failure(self):
         first = DoseRateEmulator(4, seed=7, spike_every=3, failure_every=2)
         second = DoseRateEmulator(4, seed=7, spike_every=3, failure_every=2)
