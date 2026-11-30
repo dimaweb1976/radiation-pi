@@ -1,0 +1,11 @@
+# Raspberry Pi sends readings to PostgreSQL over private Tailscale Serve.
+server_url = "https://dimlb.tail687131.ts.net"
+station_id = 3
+detector_ids = [5]
+temperature_detector_ids = [6, 7]
+temperature_sensor_addresses = ["28-0b257595b827", "28-0b25758d081d"]
+unit = "uSv/h"
+measurement_interval_seconds = 30
+heartbeat_interval_seconds = 15
+request_timeout_seconds = 5
+outbox_path = "data/pi-tailnet/outbox.sqlite3"

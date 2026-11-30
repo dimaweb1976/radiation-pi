@@ -1,6 +1,6 @@
 # radiation-pi
 
-Python client for one radiation monitoring station. It supports dose-rate and DS18B20 temperature emulation, a replaceable `Sensor` interface, an isolated server integration suite, and installation instructions for Raspberry Pi. Reading a physical DS18B20 still requires a hardware adapter.
+Python client for one radiation monitoring station. It supports dose-rate and DS18B20 temperature emulation, a replaceable `Sensor` interface, an isolated server integration suite, and installation instructions for Raspberry Pi. On Raspberry Pi it reads a physical DS18B20 over GPIO4 when the 1-Wire bus is enabled.
 
 ## Identity
 
@@ -12,6 +12,7 @@ Initial local mappings in the current server database:
 | --- | ---: | --- |
 | Riga-Lab-01 | 1 | 4 (DoseRate-01) |
 | Liepaja-Post-01 | 2 | 3 (Gamma-01) |
+| Radiation Pi | 3 | 5 (Pi Dose Rate); temperature: 6 and 7 (DS18B20) |
 
 AirTrack-01 (ID 1) and WaterTrack-01 (ID 2) are excluded until their physical quantities, units and thresholds are defined. Temperature detectors must be created on the server with `type = "Temperature"`; their measurements use `°C`. The existing dose-rate detectors continue using `uSv/h`.
 
@@ -32,12 +33,27 @@ $env:RADIATION_PI_TOKEN = '<test-device-token-for-this-station>'
 
 The token comes from the test server's `RADIATION_DEVICE_TOKENS` entry for this station. Do not copy the server's `.env.local.ps1`: it contains administrator, database and other stations' credentials. `config.local.toml` is ignored by Git. An actual Pi must use an HTTPS server URL; plain HTTP is accepted only on loopback for local development.
 
-To use a DS18B20 alongside a dose-rate detector, add `temperature_detector_ids = [<server detector ID>]` to the local TOML configuration. These IDs must be distinct from `detector_ids`. For a temperature-only station, set `detector_ids = []`. On Pi, `simulate` checks the 1-Wire bus on every temperature reading: a valid DS18B20 is marked `SENSOR`; if it is absent or has an invalid reading, the 18–30 °C fallback is marked `EMULATOR`. Dose-rate readings remain emulated. The Spring Boot dashboard and Pi monitor show the source for every new measurement; older records without a source say "Не указан". For more than one temperature detector, devices are assigned in sorted 1-Wire address order to the configured detector IDs; keep that order stable when adding probes.
+To use a DS18B20 alongside a dose-rate detector, add `temperature_detector_ids = [<server detector ID>]` to the local TOML configuration. These IDs must be distinct from `detector_ids`. For a temperature-only station, set `detector_ids = []`. On Pi, `simulate` checks the 1-Wire bus on every temperature reading: a valid DS18B20 is marked `SENSOR`; if it is absent or has an invalid reading, the 18–30 °C fallback is marked `EMULATOR`. Dose-rate readings remain emulated. The Spring Boot dashboard and Pi monitor show the source for every new measurement; older records without a source say "Не указан". For more than one temperature detector, set temperature_sensor_addresses in the same order as temperature_detector_ids to bind each detector to a physical 1-Wire address. A missing or invalid probe then falls back to EMULATOR for its own detector ID without swapping the other probe. Without explicit addresses, devices use sorted 1-Wire address order.
 
 On Pi, enable GPIO4 1-Wire now and after reboot with `sudo sh scripts/enable-onewire.sh`. The script checks for an existing overlay and avoids a duplicate config line. Check `ls /sys/bus/w1/devices/28-*` and `cat /sys/bus/w1/devices/28-*/w1_slave` before starting the client. `YES` and `t=21812` mean a valid 21.812 °C reading.
 
 For direct Raspberry Pi → Windows HTTPS testing and the public read-only Pi web monitor, follow [the LAN HTTPS and public monitor guide](docs/LAN_HTTPS_PUBLIC_MONITOR.md). The monitor listens only on Pi loopback; Tailscale Funnel supplies a public HTTPS address without exposing the Spring Boot port on the router.
 
+## Current Raspberry Pi deployment
+
+Pi sends to the Windows PostgreSQL server through private Tailscale Serve at
+https://dimlb.tail687131.ts.net. The server stores data in PostgreSQL at
+127.0.0.1:5433/radiation. The Pi uses config.pi-tailnet-postgres.toml:
+station 3, dose detector 5 and address-bound temperature detectors 6 and 7.
+The script deploy/start-emulator-tailnet-postgres.sh reads only this station's
+token from ~/.config/radiation-pi/device-token (mode 600). Cron starts it and
+deploy/start-monitor-tailnet-postgres.sh at boot. Tailscale Funnel exposes only
+the read-only Pi monitor at https://radiation-pi.tail687131.ts.net.
+
+Current messages use data/pi-tailnet/outbox.sqlite3. The former LAN outbox
+data/pi-postgres/outbox.sqlite3 is kept for historical replay after the network
+change. Its backup is data/pi-postgres/outbox-before-url-change-20261129.sqlite3.
+The older H2 test configuration remains separate.
 ## Manual sends
 
 These commands write data to the configured server, so check the URL and token first:
