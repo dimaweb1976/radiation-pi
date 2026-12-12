@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import html
 import json
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.request import urlopen
 from zoneinfo import ZoneInfo
@@ -42,8 +43,35 @@ def station_snapshot(config: Config, *, fetch=None) -> dict:
     heartbeats = fetch(config.server_url + "/api/heartbeat/latest")
     heartbeat = next((row for row in heartbeats
                       if row.get("station", {}).get("id") == config.station_id), None)
+    now = datetime.now(timezone.utc)
+    hourly = {}
+    for detector in detectors:
+        detector_id = detector["id"]
+        if detector_id in config.temperature_detector_ids:
+            history = fetch(config.server_url + f"/api/measurements/detector/{detector_id}/500")
+            hourly[detector_id] = temperature_average(history, now=now)
     return {"station": station, "detectors": detectors, "latest": latest,
-            "heartbeat": heartbeat}
+            "heartbeat": heartbeat, "hourly": hourly,
+            "temperature_detector_ids": config.temperature_detector_ids}
+
+
+def temperature_average(rows: list[dict], *, now: datetime) -> Decimal | None:
+    """Average physical readings measured during the preceding hour."""
+    values = []
+    for row in rows:
+        if row.get("source") != "SENSOR" or row.get("unit") != "°C":
+            continue
+        try:
+            measured_at = datetime.fromisoformat(row["measuredAt"].replace("Z", "+00:00"))
+            value = Decimal(str(row["value"]))
+        except (KeyError, TypeError, ValueError, InvalidOperation, AttributeError):
+            continue
+        if (measured_at.tzinfo is not None and value.is_finite()
+                and now - timedelta(hours=1) <= measured_at <= now):
+            values.append(value)
+    if not values:
+        return None
+    return (sum(values) / len(values)).quantize(Decimal("0.01"))
 
 
 def _fetch_json(url: str) -> list[dict]:
@@ -71,10 +99,25 @@ def render_page(snapshot: dict) -> bytes:
         timestamp = format_riga_time(measurement.get("createdAt")) if measurement else "—"
         source = ({"SENSOR": "Датчик", "EMULATOR": "Эмулятор"}.get(
             measurement.get("source"), "Не указан") if measurement else "—")
+        hourly = snapshot.get("hourly", {}).get(detector["id"])
+        hourly_text = f"{hourly} °C" if hourly is not None else "—"
         rows.append(f"<tr><td>{escape(detector.get('name'))}</td>"
                     f"<td>{escape(detector.get('type'))}</td>"
                     f"<td>{escape(value)}</td><td>{escape(source)}</td>"
-                    f"<td>{escape(timestamp)}</td></tr>")
+                    f"<td>{escape(timestamp)}</td><td>{escape(hourly_text)}</td></tr>")
+    physical = []
+    for detector_id in snapshot.get("temperature_detector_ids", ()):
+        measurement = snapshot["latest"].get(detector_id)
+        if measurement and measurement.get("source") == "SENSOR" and measurement.get("unit") == "°C":
+            try:
+                temperature = Decimal(str(measurement["value"]))
+                if temperature.is_finite():
+                    physical.append(temperature)
+            except (KeyError, ValueError, InvalidOperation):
+                pass
+    combined = ((sum(physical) / 2).quantize(Decimal("0.01"))
+                if len(snapshot.get("temperature_detector_ids", ())) == 2 and len(physical) == 2 else None)
+    combined_text = f"{combined} °C" if combined is not None else "— (нужны показания обоих датчиков)"
     status = station.get("status", "UNKNOWN")
     status_class = "online" if status == "ONLINE" else "offline"
     health = (f"CPU: {escape(heartbeat.get('cpuTemp'))} °C · "
@@ -92,8 +135,10 @@ table{{width:100%;border-collapse:collapse}}td,th{{padding:.7rem;text-align:left
 <p>Статус: <strong class="{status_class}">{escape(status)}</strong><br>
 Последняя связь (Рига): {escape(format_riga_time(station.get('lastSeen')))}</p>
 <p>{health}</p><h2>Последние измерения</h2><div class="scroll"><table>
-<thead><tr><th>Датчик</th><th>Тип</th><th>Значение</th><th>Источник</th><th>Время (Рига)</th></tr></thead>
+<thead><tr><th>Датчик</th><th>Тип</th><th>Значение</th><th>Источник</th><th>Время (Рига)</th><th>Ср.темп/1ч</th></tr></thead>
 <tbody>{''.join(rows)}</tbody></table></div>
+<p><strong>Средняя температура по двум датчикам:</strong> {escape(combined_text)}</p>
+<small>Средние значения рассчитаны только по показаниям с меткой «Датчик».</small><br>
 <small>Данные центрального сервера. Страница обновляется каждые 10 секунд.</small>
 </main></body></html>"""
     return page.encode("utf-8")

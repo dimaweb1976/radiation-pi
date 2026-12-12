@@ -167,6 +167,7 @@ class EmulatorTests(unittest.TestCase):
         clock = FakeClock()
         events = []
         SimulatorRunner(mixed, client=None, emit=events.append,
+                        sensors=[DoseRateEmulator(4, seed=4), TemperatureEmulator(5, seed=5)],
                         clock=clock.monotonic, sleep=clock.sleep).run(samples=1)
         readings = [event["payload"] for event in events if event.get("kind") == "measurement"]
         self.assertEqual({row["unit"] for row in readings}, {"uSv/h", "°C"})
