@@ -61,15 +61,60 @@ class EmulatorTests(unittest.TestCase):
             device = root / "28-0b257595b827"
             device.mkdir()
             reading = device / "w1_slave"
-            reading.write_text("5d 01 : crc=94 YES\n5d 01 t=21812\n", encoding="ascii")
+            reading.write_text("5d 01 4b 46 7f ff 0c 10 94 : crc=94 YES\n5d 01 4b 46 7f ff 0c 10 94 t=21812\n", encoding="ascii")
             self.assertEqual(sensor.read(), Decimal("21.812"))
             self.assertEqual(sensor.source, "SENSOR")
-            reading.write_text("5d 01 : crc=00 NO\n5d 01 t=21812\n", encoding="ascii")
+            reading.write_text("5d 01 4b 46 7f ff 0c 10 94 : crc=00 NO\n5d 01 4b 46 7f ff 0c 10 94 t=21812\n", encoding="ascii")
             self.assertTrue(Decimal("18") <= sensor.read() <= Decimal("30"))
             self.assertEqual(sensor.source, "EMULATOR")
-            reading.write_text("5d 01 : crc=94 YES\n5d 01 t=22000\n", encoding="ascii")
+            reading.write_text("60 01 4b 46 7f ff 0c 10 14 : crc=14 YES\n60 01 4b 46 7f ff 0c 10 14 t=22000\n", encoding="ascii")
             self.assertEqual(sensor.read(), Decimal("22.000"))
             self.assertEqual(sensor.source, "SENSOR")
+
+    def test_zero_scratchpad_falls_back_but_real_zero_is_valid(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            device = root / "28-0b257595b827"
+            device.mkdir()
+            reading = device / "w1_slave"
+            sensor = AutoTemperatureSensor(6, address=device.name, devices_path=root)
+            reading.write_text(
+                "00 00 00 00 00 00 00 00 00 : crc=00 YES\n"
+                "00 00 00 00 00 00 00 00 00 t=0\n", encoding="ascii")
+            self.assertTrue(Decimal("18") <= sensor.read() <= Decimal("30"))
+            self.assertEqual(sensor.source, "EMULATOR")
+            reading.write_text(
+                "00 00 4b 46 7f ff 0c 10 c8 : crc=c8 YES\n"
+                "00 00 4b 46 7f ff 0c 10 c8 t=0\n", encoding="ascii")
+            self.assertEqual(sensor.read(), Decimal("0.000"))
+            self.assertEqual(sensor.source, "SENSOR")
+            reading.write_text("", encoding="ascii")
+            self.assertTrue(Decimal("18") <= sensor.read() <= Decimal("30"))
+            self.assertEqual(sensor.source, "EMULATOR")
+
+    def test_mismatched_scratchpad_lines_fall_back(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            device = root / "28-0b257595b827"
+            device.mkdir()
+            (device / "w1_slave").write_text(
+                "5d 01 4b 46 7f ff 0c 10 94 : crc=94 YES\n"
+                "60 01 4b 46 7f ff 0c 10 14 t=22000\n", encoding="ascii")
+            sensor = AutoTemperatureSensor(6, address=device.name, devices_path=root)
+            self.assertTrue(Decimal("18") <= sensor.read() <= Decimal("30"))
+            self.assertEqual(sensor.source, "EMULATOR")
+
+    def test_false_yes_with_bad_crc_falls_back(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            device = root / "28-0b257595b827"
+            device.mkdir()
+            (device / "w1_slave").write_text(
+                "5d 01 4b 46 7f ff 0c 10 95 : crc=95 YES\n"
+                "5d 01 4b 46 7f ff 0c 10 95 t=21812\n", encoding="ascii")
+            sensor = AutoTemperatureSensor(6, address=device.name, devices_path=root)
+            self.assertTrue(Decimal("18") <= sensor.read() <= Decimal("30"))
+            self.assertEqual(sensor.source, "EMULATOR")
 
     def test_explicit_addresses_keep_detector_identity_when_one_probe_disappears(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -78,8 +123,8 @@ class EmulatorTests(unittest.TestCase):
             second = root / "28-0b257595b827"
             first.mkdir()
             second.mkdir()
-            (first / "w1_slave").write_text("aa : crc=aa YES\naa t=18125\n", encoding="ascii")
-            (second / "w1_slave").write_text("bb : crc=bb YES\nbb t=19312\n", encoding="ascii")
+            (first / "w1_slave").write_text("22 01 4b 46 7f ff 0c 10 db : crc=db YES\n22 01 4b 46 7f ff 0c 10 db t=18125\n", encoding="ascii")
+            (second / "w1_slave").write_text("35 01 4b 46 7f ff 0c 10 5f : crc=5f YES\n35 01 4b 46 7f ff 0c 10 5f t=19312\n", encoding="ascii")
             original = AutoTemperatureSensor(6, address=second.name, devices_path=root)
             added = AutoTemperatureSensor(7, address=first.name, devices_path=root)
             self.assertEqual(original.read(), Decimal("19.312"))

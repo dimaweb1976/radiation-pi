@@ -46,18 +46,45 @@ class AutoTemperatureSensor:
             device = devices[self.index] if self.index < len(devices) else None
         if device is not None:
             try:
-                lines = device.read_text(encoding="ascii").splitlines()
-                if len(lines) != 2 or not lines[0].strip().endswith("YES"):
-                    raise ValueError("invalid DS18B20 CRC")
-                marker = lines[1].rfind("t=")
-                if marker < 0:
-                    raise ValueError("missing DS18B20 temperature")
-                value = Decimal(lines[1][marker + 2:]) / 1000
-                if not value.is_finite() or not Decimal("-55") <= value <= Decimal("125"):
-                    raise ValueError("DS18B20 temperature out of range")
+                value = _parse_ds18b20_reading(device.read_text(encoding="ascii"))
                 self.source = "SENSOR"
-                return value.quantize(Decimal("0.001"))
+                return value
             except (OSError, ValueError, ArithmeticError):
                 pass
         self.source = "EMULATOR"
         return self.emulator.read()
+
+
+_SCRATCHPAD = r"(?:[0-9a-fA-F]{2} ){8}[0-9a-fA-F]{2}"
+
+
+def _parse_ds18b20_reading(reading: str) -> Decimal:
+    lines = reading.splitlines()
+    if len(lines) != 2:
+        raise ValueError("invalid DS18B20 response")
+    first = re.fullmatch(rf"({_SCRATCHPAD}) : crc=([0-9a-fA-F]{{2}}) YES",
+                         lines[0].strip())
+    second = re.fullmatch(rf"({_SCRATCHPAD}) t=(-?\d+)", lines[1].strip())
+    if first is None or second is None:
+        raise ValueError("invalid DS18B20 CRC or temperature")
+    scratchpad = bytes.fromhex(first.group(1))
+    # Nine zero bytes pass CRC8 but are not a valid powered DS18B20 response.
+    if (scratchpad != bytes.fromhex(second.group(1))
+            or scratchpad == bytes(9)
+            or scratchpad[-1] != int(first.group(2), 16)
+            or scratchpad[-1] != _crc8(scratchpad[:8])):
+        raise ValueError("invalid DS18B20 scratchpad")
+    value = Decimal(int(second.group(2))) / 1000
+    if not Decimal("-55") <= value <= Decimal("125"):
+        raise ValueError("DS18B20 temperature out of range")
+    return value.quantize(Decimal("0.001"))
+
+
+
+def _crc8(data: bytes) -> int:
+    crc = 0
+    for byte in data:
+        crc ^= byte
+        for _ in range(8):
+            crc = (crc >> 1) ^ (0x8c if crc & 1 else 0)
+    return crc
