@@ -44,6 +44,17 @@ class Outbox:
                 created_at REAL NOT NULL
             )
         """)
+        self.connection.execute("""
+            CREATE TABLE IF NOT EXISTS recent_measurements (
+                message_id TEXT PRIMARY KEY,
+                body BLOB NOT NULL,
+                created_at REAL NOT NULL
+            )
+        """)
+        self.connection.execute("""
+            CREATE INDEX IF NOT EXISTS recent_measurements_created_at
+            ON recent_measurements (created_at)
+        """)
         self.connection.commit()
         try:
             self._bind("station_id", str(station_id))
@@ -78,10 +89,20 @@ class Outbox:
                 if item.kind != kind or item.body != body:
                     raise ValueError("message_id already exists with different data")
                 return item
+            created_at = time.time()
             cursor = self.connection.execute(
                 "INSERT INTO messages (kind, message_id, body, created_at) VALUES (?, ?, ?, ?)",
-                (kind, message_id, body, time.time()),
+                (kind, message_id, body, created_at),
             )
+            if kind == "measurement":
+                self.connection.execute(
+                    "INSERT INTO recent_measurements (message_id, body, created_at) VALUES (?, ?, ?)",
+                    (message_id, body, created_at),
+                )
+                self.connection.execute(
+                    "DELETE FROM recent_measurements WHERE created_at < ?",
+                    (created_at - 7200,),
+                )
             return self.get_by_id(cursor.lastrowid)
 
     def get_by_id(self, item_id: int) -> OutboxItem | None:

@@ -1,6 +1,6 @@
 # radiation-pi
 
-Python client for one radiation monitoring station. It supports dose-rate and DS18B20 temperature emulation, a replaceable `Sensor` interface, an isolated server integration suite, and installation instructions for Raspberry Pi. On Raspberry Pi it reads a physical DS18B20 over GPIO4 when the 1-Wire bus is enabled.
+Python client for one radiation monitoring station. It supports dose-rate and DS18B20 temperature emulation, a replaceable `Sensor` interface, an isolated server integration suite, and installation instructions for Raspberry Pi. On Raspberry Pi it reads physical DS18B20 sensors over the configured 1-Wire GPIO when the bus is enabled.
 
 ## Identity
 
@@ -38,6 +38,8 @@ To use a DS18B20 alongside a dose-rate detector, add `temperature_detector_ids =
 On Pi, enable GPIO4 1-Wire now and after reboot with `sudo sh scripts/enable-onewire.sh`. The script checks for an existing overlay and avoids a duplicate config line. Check `ls /sys/bus/w1/devices/28-*` and `cat /sys/bus/w1/devices/28-*/w1_slave` before starting the client. `YES` and `t=21812` mean a valid 21.812 °C reading.
 
 For direct Raspberry Pi → Windows HTTPS testing and the public read-only Pi web monitor, follow [the LAN HTTPS and public monitor guide](docs/LAN_HTTPS_PUBLIC_MONITOR.md). The monitor listens only on Pi loopback; Tailscale Funnel supplies a public HTTPS address without exposing the Spring Boot port on the router.
+
+If the central server is unavailable, the Pi monitor switches to a clearly marked local view. It reads a rolling two-hour history kept in the same SQLite file as the delivery outbox, shows recent Pi measurements and their SENSOR/EMULATOR source, and displays the unsent queue count. The one-hour temperature averages use physical SENSOR readings only. The client continues queuing messages for replay when the server returns.
 
 ## Current Raspberry Pi deployment
 

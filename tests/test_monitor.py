@@ -1,8 +1,13 @@
+import json
+import tempfile
 import unittest
 from datetime import datetime, timezone
 from decimal import Decimal
+from pathlib import Path
 
-from radiation_pi.monitor import format_riga_time, render_page, station_snapshot, temperature_average
+from radiation_pi.config import Config
+from radiation_pi.monitor import format_riga_time, monitor_snapshot, render_page, station_snapshot, temperature_average
+from radiation_pi.outbox import Outbox
 from test_emulator import config
 
 
@@ -75,6 +80,32 @@ class MonitorTests(unittest.TestCase):
         self.assertIn("21.12 °C", page)
         snapshot["latest"][7]["source"] = "EMULATOR"
         self.assertIn("— (нужны показания обоих датчиков)", render_page(snapshot).decode("utf-8"))
+
+    def test_offline_monitor_uses_local_history_after_sent_message_is_removed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            settings = Config(**{**config().__dict__, "detector_ids": (),
+                                 "temperature_detector_ids": (6, 7),
+                                 "outbox_path": Path(directory) / "outbox.sqlite3"})
+            now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+            with Outbox(settings.outbox_path, station_id=settings.station_id,
+                        server_url=settings.server_url) as outbox:
+                for detector_id, value in ((6, 17), (7, 25)):
+                    body = json.dumps({"detectorId": detector_id, "value": value,
+                                       "unit": "°C", "source": "SENSOR",
+                                       "measuredAt": now}).encode()
+                    item = outbox.enqueue("measurement", str(detector_id), body)
+                    if detector_id == 6:
+                        outbox.acknowledge(item.id)
+            def unavailable(_url):
+                raise OSError("server offline")
+            snapshot = monitor_snapshot(settings, fetch=unavailable)
+            self.assertTrue(snapshot["local_mode"])
+            self.assertEqual(snapshot["queued"], 1)
+            self.assertEqual(set(snapshot["latest"]), {6, 7})
+            page = render_page(snapshot).decode("utf-8")
+            self.assertIn("Центральный сервер недоступен", page)
+            self.assertIn("21.00 °C", page)
+            self.assertIn("В очереди отправки: 1", page)
 
 
 if __name__ == "__main__":

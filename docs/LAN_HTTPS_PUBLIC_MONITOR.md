@@ -110,7 +110,7 @@ tailscale funnel status
 
 Funnel prints a public `https://<pi-name>.<tailnet>.ts.net/` address with a valid HTTPS certificate. It works through NAT without a router port forward. Anyone with the URL can read these station values, so use only data intended for public viewing. Funnel exposes the monitor on Pi, not the Spring Boot admin API or the Pi's SSH service. To stop publication, run `tailscale funnel --https=443 off`.
 
-This test monitor depends on the Windows HTTPS server being online. If it is stopped, the monitor returns HTTP 503. The H2 data survives a restart, but the Windows process still needs to be started again. For a permanent deployment, point the Pi config to a stable HTTPS server and use a separate station token and persistent database.
+When the Windows server is unavailable, the Pi monitor remains available and switches to a clearly marked local view. The client keeps recent measurements in its SQLite outbox database even after successful delivery, so the monitor can show fresh local readings and physical-sensor averages for the last hour. The page also shows the number of messages awaiting delivery. It returns to the server view automatically when the server responds again. The H2 data survives a restart, but the Windows process still needs to be started again. For a permanent deployment, point the Pi config to a stable HTTPS server and use a separate station token and persistent database.
 
 ## Operational PostgreSQL server
 

@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import html
 import json
+import sqlite3
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 from urllib.request import urlopen
 from zoneinfo import ZoneInfo
 
@@ -53,6 +56,85 @@ def station_snapshot(config: Config, *, fetch=None) -> dict:
     return {"station": station, "detectors": detectors, "latest": latest,
             "heartbeat": heartbeat, "hourly": hourly,
             "temperature_detector_ids": config.temperature_detector_ids}
+
+
+def monitor_snapshot(config: Config, *, fetch=None) -> dict:
+    try:
+        return station_snapshot(config, fetch=fetch)
+    except (OSError, ValueError):
+        return local_snapshot(config)
+
+
+def local_snapshot(config: Config, *, now: datetime | None = None) -> dict:
+    """Use measurements saved on Pi when the central API is unavailable."""
+    now = now or datetime.now(timezone.utc)
+    detectors = ([{"id": detector_id, "name": f"Детектор {detector_id}", "type": "Radiation"}
+                  for detector_id in config.detector_ids] +
+                 [{"id": detector_id, "name": f"DS18B20 {index + 1}", "type": "Temperature"}
+                  for index, detector_id in enumerate(config.temperature_detector_ids)])
+    configured = set(config.detector_ids) | set(config.temperature_detector_ids)
+    latest = {}
+    history = {detector_id: [] for detector_id in config.temperature_detector_ids}
+    rows, queued = _local_measurements(config.outbox_path, since=now - timedelta(hours=1))
+    last_seen = None
+    for row in rows:
+        detector_id = row.get("detectorId")
+        if type(detector_id) is not int or detector_id not in configured:
+            continue
+        try:
+            measured_at = datetime.fromisoformat(row["measuredAt"].replace("Z", "+00:00"))
+        except (KeyError, AttributeError, ValueError):
+            continue
+        if measured_at.tzinfo is None or measured_at > now:
+            continue
+        if last_seen is None or measured_at > last_seen:
+            last_seen = measured_at
+        if detector_id in history:
+            history[detector_id].append(row)
+        if (detector_id not in latest and measured_at >= now - timedelta(minutes=5)
+                and row.get("source") in {"SENSOR", "EMULATOR"}
+                and row.get("unit") == ("°C" if detector_id in history else config.unit)):
+            latest[detector_id] = {"value": row.get("value"), "unit": row["unit"],
+                                   "source": row["source"], "createdAt": row["measuredAt"]}
+    return {"station": {"name": "Raspberry Pi", "status": "ЛОКАЛЬНО",
+                        "lastSeen": last_seen.isoformat() if last_seen else None},
+            "detectors": detectors, "latest": latest, "heartbeat": None,
+            "hourly": {detector_id: temperature_average(history[detector_id], now=now)
+                       for detector_id in history},
+            "temperature_detector_ids": config.temperature_detector_ids,
+            "local_mode": True, "queued": queued}
+
+
+def _local_measurements(path: Path, *, since: datetime) -> tuple[list[dict], int]:
+    path = Path(path)
+    if not path.is_file():
+        return [], 0
+    try:
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+            queued = db.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+            try:
+                bodies = db.execute(
+                    "SELECT body FROM recent_measurements WHERE created_at >= ? "
+                    "ORDER BY created_at DESC", (since.timestamp(),)
+                ).fetchall()
+            except sqlite3.OperationalError as error:
+                if "no such table" not in str(error):
+                    raise
+                bodies = db.execute(
+                    "SELECT body FROM messages WHERE kind = 'measurement' AND created_at >= ? "
+                    "ORDER BY id DESC", (since.timestamp(),)
+                ).fetchall()
+    except sqlite3.Error:
+        return [], 0
+    rows = []
+    for (body,) in bodies:
+        try:
+            row = json.loads(body)
+            if isinstance(row, dict):
+                rows.append(row)
+        except (TypeError, ValueError):
+            continue
+    return rows, queued
 
 
 def temperature_average(rows: list[dict], *, now: datetime) -> Decimal | None:
@@ -118,28 +200,37 @@ def render_page(snapshot: dict) -> bytes:
     combined = ((sum(physical) / 2).quantize(Decimal("0.01"))
                 if len(snapshot.get("temperature_detector_ids", ())) == 2 and len(physical) == 2 else None)
     combined_text = f"{combined} °C" if combined is not None else "— (нужны показания обоих датчиков)"
+    local_mode = snapshot.get("local_mode", False)
     status = station.get("status", "UNKNOWN")
-    status_class = "online" if status == "ONLINE" else "offline"
+    status_class = "local" if local_mode else "online" if status == "ONLINE" else "offline"
     health = (f"CPU: {escape(heartbeat.get('cpuTemp'))} °C · "
               f"Disk: {escape(heartbeat.get('freeDiskGb'))} GB · "
               f"RAM: {escape(heartbeat.get('memoryPercent'))} %"
-              if heartbeat else "No heartbeat yet")
+              if heartbeat else "Технические показатели недоступны")
+    notice = ("<p class=\"notice\">Центральный сервер недоступен. Показаны локальные "
+              "измерения Raspberry Pi; синхронизация возобновится после восстановления связи.</p>"
+              if local_mode else "")
+    seen_label = "Последнее локальное измерение" if local_mode else "Последняя связь"
+    footer = (f"Локальная история Pi · В очереди отправки: {escape(snapshot.get('queued', 0))}. "
+              "Страница обновляется каждые 10 секунд."
+              if local_mode else "Данные центрального сервера. Страница обновляется каждые 10 секунд.")
     page = f"""<!doctype html>
 <html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="refresh" content="10"><title>Radiation Pi — {escape(station.get('name'))}</title>
 <style>body{{font:16px system-ui,sans-serif;max-width:850px;margin:2rem auto;padding:0 1rem;background:#f5f7fa;color:#192536}}
 main{{background:white;padding:1.5rem;border-radius:12px;box-shadow:0 2px 14px #0001}}
 table{{width:100%;border-collapse:collapse}}td,th{{padding:.7rem;text-align:left;border-bottom:1px solid #ddd}}
-.online{{color:#087a36}}.offline{{color:#b52121}}.scroll{{overflow-x:auto}}small{{color:#52606d}}</style></head>
-<body><main><h1>{escape(station.get('name'))}</h1>
+.online{{color:#087a36}}.offline{{color:#b52121}}.local{{color:#986000}}
+.notice{{background:#fff4d6;padding:.8rem;border-radius:8px}}.scroll{{overflow-x:auto}}small{{color:#52606d}}</style></head>
+<body><main><h1>{escape(station.get('name'))}</h1>{notice}
 <p>Статус: <strong class="{status_class}">{escape(status)}</strong><br>
-Последняя связь (Рига): {escape(format_riga_time(station.get('lastSeen')))}</p>
+{seen_label} (Рига): {escape(format_riga_time(station.get('lastSeen')))}</p>
 <p>{health}</p><h2>Последние измерения</h2><div class="scroll"><table>
 <thead><tr><th>Датчик</th><th>Тип</th><th>Значение</th><th>Источник</th><th>Время (Рига)</th><th>Ср.темп/1ч</th></tr></thead>
 <tbody>{''.join(rows)}</tbody></table></div>
 <p><strong>Средняя температура по двум датчикам:</strong> {escape(combined_text)}</p>
 <small>Средние значения рассчитаны только по показаниям с меткой «Датчик».</small><br>
-<small>Данные центрального сервера. Страница обновляется каждые 10 секунд.</small>
+<small>{footer}</small>
 </main></body></html>"""
     return page.encode("utf-8")
 
@@ -154,7 +245,7 @@ def serve(config: Config, *, port: int = 8765) -> None:
                 self.send_error(404)
                 return
             try:
-                body = render_page(station_snapshot(config))
+                body = render_page(monitor_snapshot(config))
                 status = 200
             except (OSError, ValueError, json.JSONDecodeError):
                 body = b"The monitoring server is temporarily unavailable."
