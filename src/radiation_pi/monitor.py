@@ -169,6 +169,20 @@ def _fetch_json(url: str) -> list[dict]:
     return result
 
 
+def read_smoke_cache(path: Path, *, now: datetime | None = None) -> dict:
+    """Read the last cloud poll without making a network request from the page."""
+    now = now or datetime.now(timezone.utc)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        checked = datetime.fromisoformat(data["last_success"].replace("Z", "+00:00"))
+        if checked.tzinfo is None or checked > now:
+            raise ValueError("invalid timestamp")
+        data["stale"] = now - checked > timedelta(minutes=10)
+        return data
+    except (OSError, ValueError, KeyError, TypeError):
+        return {"stale": True}
+
+
 def render_page(snapshot: dict) -> bytes:
     station = snapshot["station"]
     heartbeat = snapshot["heartbeat"]
@@ -214,6 +228,20 @@ def render_page(snapshot: dict) -> bytes:
     footer = (f"Локальная история Pi · В очереди отправки: {escape(snapshot.get('queued', 0))}. "
               "Страница обновляется каждые 10 секунд."
               if local_mode else "Данные центрального сервера. Страница обновляется каждые 10 секунд.")
+    smoke = snapshot.get("smoke") or {"stale": True}
+    smoke_ok = (not smoke.get("stale") and smoke.get("poll_error") is not True
+                and smoke.get("online") is True)
+    smoke_state = ({"normal": "Норма", "alarm": "Тревога"}.get(smoke.get("smoke"),
+                   smoke.get("smoke") or "—") if smoke_ok else "Нет свежих данных")
+    smoke_health = (f"Батарея: {escape(smoke.get('battery_percentage'))} % · "
+                    f"Тревога вскрытия корпуса: {'Да' if smoke.get('temper_alarm') else 'Нет'}"
+                    if smoke_ok and type(smoke.get("battery_percentage")) is int else "")
+    smoke_note = ("Данные Tuya Cloud актуальны" if smoke_ok else
+                  "Нет связи с Tuya Cloud или данные устарели; проверьте датчик в Smart Life")
+    smoke_section = (f"<h2>Smoke Detector</h2><p>Дым: <strong>{escape(smoke_state)}</strong><br>"
+                     f"{smoke_health}<br>Последний ответ (Рига): "
+                     f"{escape(format_riga_time(smoke.get('last_success')))}</p>"
+                     f"<small>{escape(smoke_note)}. Это отображение состояния, а не пожарная сигнализация.</small>")
     page = f"""<!doctype html>
 <html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="refresh" content="10"><title>Radiation Pi — {escape(station.get('name'))}</title>
@@ -230,6 +258,7 @@ table{{width:100%;border-collapse:collapse}}td,th{{padding:.7rem;text-align:left
 <tbody>{''.join(rows)}</tbody></table></div>
 <p><strong>Средняя температура по двум датчикам:</strong> {escape(combined_text)}</p>
 <small>Средние значения рассчитаны только по показаниям с меткой «Датчик».</small><br>
+{smoke_section}<br>
 <small>{footer}</small>
 </main></body></html>"""
     return page.encode("utf-8")
@@ -245,7 +274,10 @@ def serve(config: Config, *, port: int = 8765) -> None:
                 self.send_error(404)
                 return
             try:
-                body = render_page(monitor_snapshot(config))
+                snapshot = monitor_snapshot(config)
+                cache_path = Path(__file__).resolve().parents[2] / "data" / "smoke-status.json"
+                snapshot["smoke"] = read_smoke_cache(cache_path)
+                body = render_page(snapshot)
                 status = 200
             except (OSError, ValueError, json.JSONDecodeError):
                 body = b"The monitoring server is temporarily unavailable."

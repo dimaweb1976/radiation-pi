@@ -6,12 +6,30 @@ from decimal import Decimal
 from pathlib import Path
 
 from radiation_pi.config import Config
-from radiation_pi.monitor import format_riga_time, monitor_snapshot, render_page, station_snapshot, temperature_average
+from radiation_pi.monitor import format_riga_time, monitor_snapshot, read_smoke_cache, render_page, station_snapshot, temperature_average
 from radiation_pi.outbox import Outbox
 from test_emulator import config
 
 
 class MonitorTests(unittest.TestCase):
+    def test_smoke_cache_marks_old_reading_stale(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "smoke.json"
+            path.write_text(json.dumps({"last_success": "2026-12-12T10:00:00Z",
+                                        "online": True, "smoke": "normal", "battery_percentage": 84}))
+            self.assertFalse(read_smoke_cache(path, now=datetime(2026, 12, 12, 10, 5, tzinfo=timezone.utc))["stale"])
+            self.assertTrue(read_smoke_cache(path, now=datetime(2026, 12, 12, 10, 11, tzinfo=timezone.utc))["stale"])
+
+    def test_smoke_section_does_not_show_stale_normal_as_current(self):
+        snapshot = {"station": {"name": "Pi", "status": "ONLINE"},
+                    "heartbeat": None, "detectors": [], "latest": {},
+                    "temperature_detector_ids": (), "smoke": {"stale": True,
+                    "smoke": "normal", "battery_percentage": 84}}
+        page = render_page(snapshot).decode("utf-8")
+        self.assertIn("Smoke Detector", page)
+        self.assertIn("Нет свежих данных", page)
+        self.assertNotIn("Дым: <strong>Норма</strong>", page)
+
     def test_riga_time_uses_winter_and_summer_offsets(self):
         self.assertEqual(format_riga_time("2026-11-22T09:25:04Z"), "22.11.2026 11:25:04")
         self.assertEqual(format_riga_time("2026-07-22T09:25:04Z"), "22.07.2026 12:25:04")
@@ -78,6 +96,11 @@ class MonitorTests(unittest.TestCase):
         self.assertIn("18.25 °C", page)
         self.assertIn("24.50 °C", page)
         self.assertIn("21.12 °C", page)
+        snapshot["smoke"] = {"smoke": "normal", "temper_alarm": False,
+                             "battery_percentage": 84, "online": True, "stale": False}
+        page = render_page(snapshot).decode("utf-8")
+        self.assertIn("Тревога вскрытия корпуса: Нет", page)
+        self.assertNotIn("Температурная тревога", page)
         snapshot["latest"][7]["source"] = "EMULATOR"
         self.assertIn("— (нужны показания обоих датчиков)", render_page(snapshot).decode("utf-8"))
 
