@@ -4,16 +4,21 @@ from __future__ import annotations
 
 import html
 import json
+import base64
+import hmac
+import secrets
 import sqlite3
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs
 from urllib.request import urlopen
 from zoneinfo import ZoneInfo
 
 from .config import Config
+from .thermostat import Thermostat
 
 
 def format_riga_time(value: str | None) -> str:
@@ -242,6 +247,17 @@ def render_page(snapshot: dict) -> bytes:
                      f"{smoke_health}<br>Последний ответ (Рига): "
                      f"{escape(format_riga_time(smoke.get('last_success')))}</p>"
                      f"<small>{escape(smoke_note)}. Это отображение состояния, а не пожарная сигнализация.</small>")
+    thermostat = snapshot.get("thermostat") or {}
+    thermostat_status = "Включено" if thermostat.get("enabled") else "Выключено"
+    relay_status = {True: "Включено", False: "Выключено"}.get(thermostat.get("relay_on"), "Неизвестно")
+    on_below = escape(thermostat.get("on_below", "16"))
+    off_at = escape(thermostat.get("off_at", "18"))
+    thermostat_section = (f"<h2>Слежение за температурой</h2>"
+                          f"<p>Режим: {thermostat_status} · Реле: {relay_status}</p>"
+                          f"<p>Включение при средней &lt; {on_below} °C; выключение при ≥ {off_at} °C. "
+                          f"Только два свежих показания с меткой «Датчик».</p>"
+                          f"<p><a class=\"control-button\" href=\"/control\">Управление слежением</a></p>"
+                          f"<small>{escape(thermostat.get('error') or '')}</small>")
     page = f"""<!doctype html>
 <html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="refresh" content="10"><title>Radiation Pi — {escape(station.get('name'))}</title>
@@ -249,7 +265,8 @@ def render_page(snapshot: dict) -> bytes:
 main{{background:white;padding:1.5rem;border-radius:12px;box-shadow:0 2px 14px #0001}}
 table{{width:100%;border-collapse:collapse}}td,th{{padding:.7rem;text-align:left;border-bottom:1px solid #ddd}}
 .online{{color:#087a36}}.offline{{color:#b52121}}.local{{color:#986000}}
-.notice{{background:#fff4d6;padding:.8rem;border-radius:8px}}.scroll{{overflow-x:auto}}small{{color:#52606d}}</style></head>
+.notice{{background:#fff4d6;padding:.8rem;border-radius:8px}}.scroll{{overflow-x:auto}}small{{color:#52606d}}
+.control-button{{display:inline-block;background:#1765a8;color:white;padding:.7rem 1rem;border-radius:6px;text-decoration:none}}</style></head>
 <body><main><h1>{escape(station.get('name'))}</h1>{notice}
 <p>Статус: <strong class="{status_class}">{escape(status)}</strong><br>
 {seen_label} (Рига): {escape(format_riga_time(station.get('lastSeen')))}</p>
@@ -259,6 +276,7 @@ table{{width:100%;border-collapse:collapse}}td,th{{padding:.7rem;text-align:left
 <p><strong>Средняя температура по двум датчикам:</strong> {escape(combined_text)}</p>
 <small>Средние значения рассчитаны только по показаниям с меткой «Датчик».</small><br>
 {smoke_section}<br>
+{thermostat_section}<br>
 <small>{footer}</small>
 </main></body></html>"""
     return page.encode("utf-8")
@@ -268,8 +286,85 @@ def serve(config: Config, *, port: int = 8765) -> None:
     if not 1 <= port <= 65535:
         raise ValueError("port must be between 1 and 65535")
 
+    root = Path(__file__).resolve().parents[2]
+    thermostat = Thermostat(config.outbox_path, config.temperature_detector_ids, root)
+    thermostat.run()
+    csrf_token = secrets.token_urlsafe(24)
+    auth_file = root / "data" / "thermostat.auth"
+
     class Handler(BaseHTTPRequestHandler):
+        def authorized(self):
+            try:
+                import os
+                if os.stat(auth_file).st_mode & 0o077:
+                    return False
+                password = auth_file.read_text(encoding="utf-8").strip()
+                supplied = self.headers.get("Authorization", "")
+                if not supplied.startswith("Basic "):
+                    return False
+                decoded = base64.b64decode(supplied[6:], validate=True).decode("utf-8")
+                return hmac.compare_digest(decoded, "admin:" + password)
+            except (OSError, ValueError, UnicodeError):
+                return False
+
+        def send_body(self, body: bytes, status=200):
+            self.send_response(status)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def require_auth(self):
+            if self.authorized():
+                return True
+            self.send_response(401)
+            self.send_header("WWW-Authenticate", 'Basic realm="Pi temperature control"')
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return False
+
         def do_GET(self):
+            if self.path == "/control":
+                if not self.require_auth():
+                    return
+                state = thermostat.status()
+                action = "Выключить слежение" if state["enabled"] else "Включить слежение"
+                mode = "Включено" if state["enabled"] else "Выключено"
+                relay = {True: "Включено", False: "Выключено"}.get(state["relay_on"], "Неизвестно")
+                on_below = html.escape(state["on_below"])
+                off_at = html.escape(state["off_at"])
+                body = ("<!doctype html><html lang=ru><meta charset=utf-8>"
+                        "<meta name=viewport content='width=device-width,initial-scale=1'>"
+                        "<meta http-equiv=refresh content=20>"
+                        "<title>Управление температурой</title>"
+                        "<style>body{font:18px system-ui;max-width:620px;margin:2rem auto;padding:1rem}"
+                        "button,input{font-size:1.1rem;padding:.5rem}label{display:block;margin:.7rem 0}"
+                        "input{width:7rem}</style>"
+                        f"<h1>Слежение за температурой</h1><p>Режим: {mode} · Реле: {relay}</p>"
+                        f"<p>Средняя: {html.escape(state['mean'] or '—')} °C</p>"
+                        f"<p>{html.escape(state['error'])}</p>"
+                        f"<p>Включить при средней &lt; {on_below} °C, выключить при ≥ {off_at} °C. "
+                        "Потеря любого датчика останавливает режим. "
+                        "Розетка отключается своим таймером не позднее 120 секунд после остановки Pi.</p>"
+                        f"<form method=post action=/control><input type=hidden name=csrf value='{csrf_token}'>"
+                        "<input type=hidden name=action value=set_enabled>"
+                        f"<input type=hidden name=enabled value='{0 if state['enabled'] else 1}'>"
+                        f"<button type=submit>{action}</button></form>"
+                        "<h2>Пороги срабатывания</h2>"
+                        f"<form method=post action=/control><input type=hidden name=csrf value='{csrf_token}'>"
+                        "<input type=hidden name=action value=save_thresholds>"
+                        f"<label>Включить ниже <input type=number name=on_below min=5 max=30 step=0.1 required value='{on_below}'> °C</label>"
+                        f"<label>Выключить от <input type=number name=off_at min=5 max=30 step=0.1 required value='{off_at}'> °C</label>"
+                        "<p>Допустимо 5–30 °C с шагом 0,1 °C; разница не меньше 1 °C.</p>"
+                        "<button type=submit>Сохранить пороги</button></form>"
+                        "<p><a href=/ >Назад к монитору</a></p>"
+                        "</html>").encode("utf-8")
+                self.send_body(body)
+                return
             if self.path != "/":
                 self.send_error(404)
                 return
@@ -277,6 +372,7 @@ def serve(config: Config, *, port: int = 8765) -> None:
                 snapshot = monitor_snapshot(config)
                 cache_path = Path(__file__).resolve().parents[2] / "data" / "smoke-status.json"
                 snapshot["smoke"] = read_smoke_cache(cache_path)
+                snapshot["thermostat"] = thermostat.status()
                 body = render_page(snapshot)
                 status = 200
             except (OSError, ValueError, json.JSONDecodeError):
@@ -290,6 +386,48 @@ def serve(config: Config, *, port: int = 8765) -> None:
             self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'")
             self.end_headers()
             self.wfile.write(body)
+
+        def do_POST(self):
+            if self.path != "/control":
+                self.send_error(404)
+                return
+            if not self.require_auth():
+                return
+            host = self.headers.get("Host", "")
+            origin = self.headers.get("Origin", "")
+            allowed = {"https://" + host}
+            if host in {f"127.0.0.1:{port}", f"localhost:{port}"}:
+                allowed.add("http://" + host)
+            if origin not in allowed:
+                self.send_error(403, "invalid origin")
+                return
+            try:
+                size = int(self.headers.get("Content-Length", "0"))
+                if not 0 < size <= 200:
+                    raise ValueError
+                form = parse_qs(self.rfile.read(size).decode("ascii"), strict_parsing=True)
+                if form.get("csrf") != [csrf_token]:
+                    raise ValueError
+                if form.get("action") == ["set_enabled"] and set(form) == {"csrf", "action", "enabled"}:
+                    if form.get("enabled") not in (["0"], ["1"]):
+                        raise ValueError
+                    thermostat.set_enabled(form["enabled"] == ["1"])
+                elif form.get("action") == ["save_thresholds"] and set(form) == {"csrf", "action", "on_below", "off_at"}:
+                    if len(form["on_below"]) != 1 or len(form["off_at"]) != 1:
+                        raise ValueError
+                    thermostat.set_thresholds(form["on_below"][0], form["off_at"][0])
+                else:
+                    raise ValueError
+            except (ValueError, UnicodeError):
+                self.send_error(400, "invalid request, sensor data, or threshold values")
+                return
+            except OSError:
+                self.send_error(503, "could not save threshold values")
+                return
+            self.send_response(303)
+            self.send_header("Location", "/control")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
 
     with HTTPServer(("127.0.0.1", port), Handler) as server:
         print(f"Pi monitor: http://127.0.0.1:{port}/", flush=True)
