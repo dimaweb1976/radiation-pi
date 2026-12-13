@@ -1,4 +1,4 @@
-"""Small, read-only station monitor served on Pi loopback."""
+"""Pi station monitor and authenticated controls served on loopback."""
 
 from __future__ import annotations
 
@@ -8,6 +8,8 @@ import base64
 import hmac
 import secrets
 import sqlite3
+import subprocess
+import threading
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
@@ -19,6 +21,30 @@ from zoneinfo import ZoneInfo
 
 from .config import Config
 from .thermostat import Thermostat
+
+
+REBOOT_HELPER = "/usr/local/sbin/radiation-pi-reboot"
+
+
+def reboot_helper_available() -> bool:
+    """The web process must never prompt for a system password."""
+    if not Path(REBOOT_HELPER).is_file():
+        return False
+    try:
+        result = subprocess.run(["sudo", "-n", "-l", REBOOT_HELPER],
+                                stdin=subprocess.DEVNULL, capture_output=True,
+                                timeout=3, check=False)
+        return result.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def prepare_reboot(thermostat: Thermostat) -> None:
+    """Stop automation and require confirmed OFF before restarting the Pi."""
+    thermostat.set_enabled(False)
+    state = thermostat.status()
+    if state["relay_on"] is not False or state["error"]:
+        raise RuntimeError("розетка не подтвердила OFF; перезагрузка отменена")
 
 
 def format_riga_time(value: str | None) -> str:
@@ -188,6 +214,29 @@ def read_smoke_cache(path: Path, *, now: datetime | None = None) -> dict:
         return {"stale": True}
 
 
+def active_network_channel(route_table: str | None = None) -> str:
+    """Report the interface carrying the lowest-metric IPv4 default route."""
+    if route_table is None:
+        try:
+            route_table = Path("/proc/net/route").read_text(encoding="ascii")
+        except OSError:
+            return "Неизвестно"
+    routes = []
+    for line in route_table.splitlines()[1:]:
+        fields = line.split()
+        if len(fields) < 8 or fields[1] != "00000000" or fields[7] != "00000000":
+            continue
+        try:
+            if int(fields[3], 16) & 1:
+                routes.append((int(fields[6]), fields[0]))
+        except ValueError:
+            continue
+    if not routes:
+        return "Нет сети"
+    interface = min(routes)[1]
+    return {"eth0": "Ethernet", "wlan0": "Wi-Fi"}.get(interface, interface)
+
+
 def render_page(snapshot: dict) -> bytes:
     station = snapshot["station"]
     heartbeat = snapshot["heartbeat"]
@@ -268,7 +317,7 @@ table{{width:100%;border-collapse:collapse}}td,th{{padding:.7rem;text-align:left
 .notice{{background:#fff4d6;padding:.8rem;border-radius:8px}}.scroll{{overflow-x:auto}}small{{color:#52606d}}
 .control-button{{display:inline-block;background:#1765a8;color:white;padding:.7rem 1rem;border-radius:6px;text-decoration:none}}</style></head>
 <body><main><h1>{escape(station.get('name'))}</h1>{notice}
-<p>Статус: <strong class="{status_class}">{escape(status)}</strong><br>
+<p>Статус: <strong class="{status_class}">{escape(status)}</strong> · Канал: {escape(snapshot.get('network_channel', 'Неизвестно'))}<br>
 {seen_label} (Рига): {escape(format_riga_time(station.get('lastSeen')))}</p>
 <p>{health}</p><h2>Последние измерения</h2><div class="scroll"><table>
 <thead><tr><th>Датчик</th><th>Тип</th><th>Значение</th><th>Источник</th><th>Время (Рига)</th><th>Ср.темп/1ч</th></tr></thead>
@@ -291,6 +340,26 @@ def serve(config: Config, *, port: int = 8765) -> None:
     thermostat.run()
     csrf_token = secrets.token_urlsafe(24)
     auth_file = root / "data" / "thermostat.auth"
+    reboot_pending = threading.Event()
+
+    def request_system_reboot() -> None:
+        try:
+            result = subprocess.run(["sudo", "-n", REBOOT_HELPER],
+                                    stdin=subprocess.DEVNULL, capture_output=True,
+                                    timeout=10, check=False)
+            if result.returncode == 0:
+                return
+            error = "reboot helper exited without restarting Pi"
+        except (OSError, subprocess.TimeoutExpired):
+            error = "reboot helper failed to start"
+        log_path = root / "data" / "pi-postgres" / "reboot.log"
+        try:
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            with log_path.open("a", encoding="utf-8") as log:
+                log.write(error + "\n")
+        except OSError:
+            pass
+        reboot_pending.clear()
 
     class Handler(BaseHTTPRequestHandler):
         def authorized(self):
@@ -337,13 +406,23 @@ def serve(config: Config, *, port: int = 8765) -> None:
                 relay = {True: "Включено", False: "Выключено"}.get(state["relay_on"], "Неизвестно")
                 on_below = html.escape(state["on_below"])
                 off_at = html.escape(state["off_at"])
+                reboot_ready = reboot_helper_available()
+                reboot_button = ("<form method=post action=/control>"
+                                 f"<input type=hidden name=csrf value='{csrf_token}'>"
+                                 "<input type=hidden name=action value=reboot>"
+                                 "<label><input type=checkbox name=confirm value=yes required>"
+                                 "Подтверждаю перезагрузку Pi</label>"
+                                 "<button type=submit>Перезагрузить Pi</button></form>"
+                                 if reboot_ready else
+                                 "<p>Кнопка пока недоступна: выполните в SSH "
+                                 "<code>sudo sh scripts/install-reboot-helper.sh</code>.</p>")
                 body = ("<!doctype html><html lang=ru><meta charset=utf-8>"
                         "<meta name=viewport content='width=device-width,initial-scale=1'>"
                         "<meta http-equiv=refresh content=20>"
                         "<title>Управление температурой</title>"
                         "<style>body{font:18px system-ui;max-width:620px;margin:2rem auto;padding:1rem}"
                         "button,input{font-size:1.1rem;padding:.5rem}label{display:block;margin:.7rem 0}"
-                        "input{width:7rem}</style>"
+                        "input[type=number]{width:7rem}</style>"
                         f"<h1>Слежение за температурой</h1><p>Режим: {mode} · Реле: {relay}</p>"
                         f"<p>Средняя: {html.escape(state['mean'] or '—')} °C</p>"
                         f"<p>{html.escape(state['error'])}</p>"
@@ -361,6 +440,10 @@ def serve(config: Config, *, port: int = 8765) -> None:
                         f"<label>Выключить от <input type=number name=off_at min=5 max=30 step=0.1 required value='{off_at}'> °C</label>"
                         "<p>Допустимо 5–30 °C с шагом 0,1 °C; разница не меньше 1 °C.</p>"
                         "<button type=submit>Сохранить пороги</button></form>"
+                        "<h2>Перезагрузка Pi</h2>"
+                        "<p>Слежение остановится, розетка должна подтвердить OFF. "
+                        "Перезагрузка ОС не снимает питание с датчиков DS18B20.</p>"
+                        f"{reboot_button}"
                         "<p><a href=/ >Назад к монитору</a></p>"
                         "</html>").encode("utf-8")
                 self.send_body(body)
@@ -373,6 +456,7 @@ def serve(config: Config, *, port: int = 8765) -> None:
                 cache_path = Path(__file__).resolve().parents[2] / "data" / "smoke-status.json"
                 snapshot["smoke"] = read_smoke_cache(cache_path)
                 snapshot["thermostat"] = thermostat.status()
+                snapshot["network_channel"] = active_network_channel()
                 body = render_page(snapshot)
                 status = 200
             except (OSError, ValueError, json.JSONDecodeError):
@@ -402,6 +486,7 @@ def serve(config: Config, *, port: int = 8765) -> None:
                 self.send_error(403, "invalid origin")
                 return
             try:
+                reboot_requested = False
                 size = int(self.headers.get("Content-Length", "0"))
                 if not 0 < size <= 200:
                     raise ValueError
@@ -416,6 +501,17 @@ def serve(config: Config, *, port: int = 8765) -> None:
                     if len(form["on_below"]) != 1 or len(form["off_at"]) != 1:
                         raise ValueError
                     thermostat.set_thresholds(form["on_below"][0], form["off_at"][0])
+                elif form.get("action") == ["reboot"] and set(form) == {"csrf", "action", "confirm"}:
+                    if form.get("confirm") != ["yes"]:
+                        raise ValueError
+                    if reboot_pending.is_set():
+                        self.send_error(409, "reboot is already scheduled")
+                        return
+                    if not reboot_helper_available():
+                        self.send_error(503, "reboot helper is not installed")
+                        return
+                    prepare_reboot(thermostat)
+                    reboot_requested = True
                 else:
                     raise ValueError
             except (ValueError, UnicodeError):
@@ -423,6 +519,19 @@ def serve(config: Config, *, port: int = 8765) -> None:
                 return
             except OSError:
                 self.send_error(503, "could not save threshold values")
+                return
+            except RuntimeError:
+                self.send_error(503, "socket did not confirm OFF; reboot cancelled")
+                return
+            if reboot_requested:
+                reboot_pending.set()
+                self.send_body(("<!doctype html><html lang=ru><meta charset=utf-8>"
+                                "<h1>Pi перезагружается</h1>"
+                                "<p>Розетка выключена. Подождите около минуты и откройте монитор снова.</p>"
+                                "</html>").encode("utf-8"))
+                timer = threading.Timer(2, request_system_reboot)
+                timer.daemon = True
+                timer.start()
                 return
             self.send_response(303)
             self.send_header("Location", "/control")

@@ -6,12 +6,42 @@ from decimal import Decimal
 from pathlib import Path
 
 from radiation_pi.config import Config
-from radiation_pi.monitor import format_riga_time, monitor_snapshot, read_smoke_cache, render_page, station_snapshot, temperature_average
+from radiation_pi.monitor import active_network_channel, format_riga_time, monitor_snapshot, prepare_reboot, read_smoke_cache, render_page, station_snapshot, temperature_average
 from radiation_pi.outbox import Outbox
 from test_emulator import config
 
 
 class MonitorTests(unittest.TestCase):
+    def test_reboot_requires_confirmed_socket_off(self):
+        class FakeThermostat:
+            def __init__(self, relay_on, error=""):
+                self.relay_on = relay_on
+                self.error = error
+                self.disabled = False
+
+            def set_enabled(self, enabled):
+                self.disabled = enabled is False
+
+            def status(self):
+                return {"relay_on": self.relay_on, "error": self.error}
+
+        safe = FakeThermostat(False)
+        prepare_reboot(safe)
+        self.assertTrue(safe.disabled)
+        for relay_on, error in [(None, ""), (True, ""), (False, "plug error")]:
+            unsafe = FakeThermostat(relay_on, error)
+            with self.assertRaises(RuntimeError):
+                prepare_reboot(unsafe)
+            self.assertTrue(unsafe.disabled)
+
+    def test_network_channel_uses_lowest_metric_default_route(self):
+        header = "Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT\n"
+        wifi = "wlan0 00000000 01C8A8C0 0003 0 0 600 00000000 0 0 0\n"
+        wire = "eth0 00000000 01C8A8C0 0003 0 0 100 00000000 0 0 0\n"
+        self.assertEqual(active_network_channel(header + wifi + wire), "Ethernet")
+        self.assertEqual(active_network_channel(header + wifi), "Wi-Fi")
+        self.assertEqual(active_network_channel(header), "Нет сети")
+
     def test_smoke_cache_marks_old_reading_stale(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "smoke.json"
