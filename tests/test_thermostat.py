@@ -82,11 +82,35 @@ class ThermostatTests(unittest.TestCase):
             controller = FakeThermostat(Path(directory))
             controller.fake_mean = Decimal("17")
             controller.set_enabled(True)
-            self.assertFalse(controller.relay_on)
+            self.assertTrue(controller.relay_on)
             controller.set_thresholds("17.5", "19")
             self.assertTrue(controller.relay_on)
             controller.set_thresholds("15", "16")
             self.assertFalse(controller.relay_on)
+
+    def test_running_heater_keeps_latch_when_thresholds_change(self):
+        with tempfile.TemporaryDirectory() as directory:
+            controller = FakeThermostat(Path(directory))
+            controller.fake_mean = Decimal("14")
+            controller.set_enabled(True)
+            self.assertTrue(controller.relay_on)
+            controller.fake_mean = Decimal("17")
+            controller.set_thresholds("15", "21")
+            self.assertTrue(controller.relay_on)
+            controller.set_enabled(True)  # Duplicate enable must not reset the latch.
+            self.assertTrue(controller.relay_on)
+            controller.fake_mean = Decimal("20.9")
+            controller.tick()
+            self.assertTrue(controller.relay_on)
+            controller.fake_mean = Decimal("21")
+            controller.tick()
+            self.assertFalse(controller.relay_on)
+            controller.fake_mean = Decimal("15")
+            controller.tick()
+            self.assertFalse(controller.relay_on)
+            controller.fake_mean = Decimal("14.9")
+            controller.tick()
+            self.assertTrue(controller.relay_on)
 
     def test_controller_switches_and_fails_off_on_sensor_loss(self):
         controller = FakeThermostat()
@@ -106,27 +130,53 @@ class ThermostatTests(unittest.TestCase):
         self.assertFalse(controller.status()["relay_on"])
         self.assertFalse(controller.status()["enabled"])
 
-    def test_controller_stops_after_continuous_limit(self):
+    def test_controller_continues_after_thirty_minutes_below_off_threshold(self):
         controller = FakeThermostat()
         controller.set_enabled(True)
-        controller.on_since = datetime.now(timezone.utc) - timedelta(minutes=31)
-        controller.tick()
+        controller._tick_locked(self.now + timedelta(minutes=31))
+        self.assertTrue(controller.status()["relay_on"])
+        self.assertTrue(controller.status()["enabled"])
+        self.assertEqual(controller.actions[-2:], ["status", "on"])
+        controller.fake_mean = Decimal("21")
+        controller._tick_locked(self.now + timedelta(minutes=32))
         self.assertFalse(controller.status()["relay_on"])
-        self.assertFalse(controller.status()["enabled"])
-        self.assertIn("30 минут", controller.status()["error"])
 
-    def test_enable_in_hysteresis_band_does_not_adopt_manual_on(self):
+    def test_explicit_enable_heats_in_band_then_waits_for_lower_threshold(self):
         with tempfile.TemporaryDirectory() as directory:
             controller = FakeThermostat(Path(directory))
             controller.fake_mean = Decimal("20")
-            controller.plug_on = True
             controller.set_thresholds("16", "21")
             controller.set_enabled(True)
             self.assertTrue(controller.enabled)
+            self.assertTrue(controller.relay_on)
+            controller.fake_mean = Decimal("21")
+            controller.tick()
             self.assertFalse(controller.relay_on)
-            self.assertFalse(controller.plug_on)
+            controller.fake_mean = Decimal("20")
+            controller.tick()
+            self.assertFalse(controller.relay_on)
+            controller.fake_mean = Decimal("15.9")
+            controller.tick()
+            self.assertTrue(controller.relay_on)
 
-    def test_external_relay_change_stops_tracking(self):
+    def test_explicit_enable_at_upper_limit_remains_off(self):
+        controller = FakeThermostat()
+        controller.fake_mean = Decimal("18")
+        controller.plug_on = True
+        controller.set_enabled(True)
+        self.assertTrue(controller.enabled)
+        self.assertFalse(controller.relay_on)
+        self.assertFalse(controller.plug_on)
+
+    def test_explicit_enable_requires_valid_sensor_readings(self):
+        controller = FakeThermostat()
+        controller.fake_mean = None
+        with self.assertRaisesRegex(ValueError, "датчик отсутствует"):
+            controller.set_enabled(True)
+        self.assertFalse(controller.enabled)
+        self.assertFalse(controller.plug_on)
+
+    def test_manual_off_stops_tracking_without_reversing_external_change(self):
         controller = FakeThermostat()
         controller.set_enabled(True)
         self.assertTrue(controller.relay_on)
@@ -134,7 +184,40 @@ class ThermostatTests(unittest.TestCase):
         controller.tick()
         self.assertFalse(controller.enabled)
         self.assertFalse(controller.relay_on)
-        self.assertIn("переключена вне слежения", controller.error)
+        self.assertTrue(controller.manual_override)
+        self.assertEqual(controller.actions[-1], "status")
+        self.assertIn("вне автоматики", controller.error)
+
+    def test_manual_on_stops_tracking_and_remains_on_with_missing_sensor(self):
+        controller = FakeThermostat()
+        controller.fake_mean = Decimal("18")
+        controller.set_enabled(True)
+        self.assertFalse(controller.relay_on)
+        controller.plug_on = True  # Smart Life or the button switches ON.
+        controller.fake_mean = None
+        controller.tick()
+        self.assertFalse(controller.enabled)
+        self.assertTrue(controller.relay_on)
+        self.assertTrue(controller.manual_override)
+        self.assertEqual(controller.actions[-1], "status")
+        controller.tick()  # A failed sensor must not cancel manual control.
+        controller.set_enabled(False)
+        self.assertTrue(controller.plug_on)
+        self.assertNotIn("off", controller.actions[-2:])
+
+    def test_manual_on_is_observed_while_tracking_is_disabled(self):
+        with tempfile.TemporaryDirectory() as directory:
+            controller = FakeThermostat(Path(directory))
+            controller.plug_on = True
+            controller.tick()
+            self.assertTrue(controller.status()["relay_on"])
+            self.assertTrue(controller.status()["manual_override"])
+            controller.fake_mean = None
+            with self.assertRaisesRegex(ValueError, "датчик отсутствует"):
+                controller.set_enabled(True)
+            self.assertTrue(controller.plug_on)
+            controller.set_thresholds("15", "21")
+            self.assertTrue(controller.plug_on)
 
 
 if __name__ == "__main__":

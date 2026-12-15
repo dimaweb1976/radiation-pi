@@ -17,7 +17,6 @@ from pathlib import Path
 LOW = Decimal("16")
 HIGH = Decimal("18")
 MAX_READING_AGE = timedelta(seconds=90)
-MAX_ON_TIME = timedelta(minutes=30)
 
 
 def physical_mean(rows: list[dict], ids: tuple[int, ...], *, now: datetime) -> Decimal:
@@ -89,10 +88,11 @@ class Thermostat:
         self.lock = threading.RLock()
         self.enabled = False  # Never resume unattended heating after a reboot.
         self.relay_on: bool | None = None
+        self.manual_override = False
+        self.socket_error = ""
         self.mean: Decimal | None = None
         self.error = ""
         self.last_check: datetime | None = None
-        self.on_since: datetime | None = None
         self.settings_path = root / "data" / "thermostat-settings.json"
         self.low, self.high = LOW, HIGH
         self.settings_valid = True
@@ -107,6 +107,8 @@ class Thermostat:
     def status(self) -> dict:
         with self.lock:
             return {"enabled": self.enabled, "relay_on": self.relay_on,
+                    "manual_override": self.manual_override,
+                    "socket_error": self.socket_error,
                     "mean": str(self.mean) if self.mean is not None else None,
                     "on_below": str(self.low), "off_at": str(self.high),
                     "error": self.error,
@@ -150,66 +152,114 @@ class Thermostat:
         rows, _ = _local_measurements(self.outbox_path, since=now - MAX_READING_AGE)
         return physical_mean(rows, self.detector_ids, now=now)
 
+    def _observe_socket_locked(self) -> None:
+        """Record external changes while Pi does not own the relay."""
+        try:
+            actual = self._plug("status")
+        except (OSError, subprocess.TimeoutExpired):
+            self.relay_on = None
+            self.socket_error = "Состояние розетки недоступно"
+            return
+        self.socket_error = ""
+        if actual != self.relay_on:
+            if actual or self.manual_override:
+                self.manual_override = True
+            self.relay_on = actual
+
+    def observe_socket(self) -> None:
+        with self.lock:
+            if not self.enabled:
+                self._observe_socket_locked()
+
+    def _release_external_locked(self, actual: bool) -> None:
+        self.enabled = False
+        self.mean = None
+        self.relay_on = actual
+        self.manual_override = True
+        self.socket_error = ""
+        self.error = "Розетка переключена вне автоматики; Pi не управляет ей"
+
     def set_enabled(self, enabled: bool) -> None:
         with self.lock:
             if not enabled:
+                if not self.enabled:
+                    self._observe_socket_locked()
+                    return
+                try:
+                    actual = self._plug("status")
+                    self.socket_error = ""
+                    if self.relay_on is not None and actual != self.relay_on:
+                        self._release_external_locked(actual)
+                        return
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
                 self.enabled = False
                 self.mean = None
+                self.manual_override = False
                 try:
                     self.relay_on = self._plug("off")
                     self.error = ""
+                    self.socket_error = ""
                 except (OSError, subprocess.TimeoutExpired):
+                    self.relay_on = None
                     self.error = "Не удалось подтвердить выключение; проверьте розетку в Smart Life"
-                self.on_since = None
+                    self.socket_error = "Состояние розетки недоступно"
+                return
+            if self.enabled:
+                # A repeated enable request must keep the active hysteresis phase.
+                self._tick_locked(datetime.now(timezone.utc))
                 return
             # Validate measurements before taking ownership of the socket.
             if not self.settings_valid:
                 raise ValueError("сначала сохраните корректные пороги")
             self.mean = self._mean(datetime.now(timezone.utc))
             self.enabled = True
+            self.manual_override = False
             self.error = ""
-            # A new session starts OFF in the hysteresis band. Do not adopt a
-            # socket state that was set manually before tracking was enabled.
+            # Start from an unknown relay state; the first tick verifies the
+            # socket and applies the explicit-start rule.
             self.relay_on = None
-            self.on_since = None
-            self._tick_locked(datetime.now(timezone.utc))
+            self._tick_locked(datetime.now(timezone.utc), force_on=True)
 
     def tick(self) -> None:
         with self.lock:
             if self.enabled:
                 self._tick_locked(datetime.now(timezone.utc))
+            else:
+                self._observe_socket_locked()
 
-    def _tick_locked(self, now: datetime) -> None:
+    def _tick_locked(self, now: datetime, *, force_on: bool = False) -> None:
         self.last_check = now
         try:
-            self.mean = self._mean(now)
             actual = self._plug("status")
+            self.socket_error = ""
             if self.relay_on is not None and actual != self.relay_on:
-                raise ValueError("розетка переключена вне слежения; режим остановлен")
-            if actual and self.on_since is None:
-                self.on_since = now
-            if actual and self.on_since and now - self.on_since >= MAX_ON_TIME:
-                raise ValueError("достигнут лимит непрерывной работы 30 минут")
-            desired = target_relay(self.mean, self.relay_on is True, self.low, self.high)
+                self._release_external_locked(actual)
+                return
+            self.mean = self._mean(now)
+            # The user's explicit start begins heating below the upper limit.
+            # Later checks use the previous confirmed relay state for hysteresis.
+            desired = (self.mean < self.high if force_on else
+                       target_relay(self.mean, self.relay_on is True, self.low, self.high))
             if desired:
                 # 'on' also resets and verifies the socket's 120-second countdown.
                 self.relay_on = self._plug("on")
                 if not self.relay_on:
                     raise OSError("розетка не включилась")
-                if self.on_since is None:
-                    self.on_since = now
             else:
                 self.relay_on = self._plug("off") if actual else False
-                self.on_since = None
             self.error = ""
         except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
             self.enabled = False
+            self.manual_override = False
             self.error = str(exc)
+            self.relay_on = None
             try:
                 self.relay_on = self._plug("off")
+                self.socket_error = ""
             except (OSError, subprocess.TimeoutExpired):
                 self.error += "; выключение не подтверждено, проверьте Smart Life"
-            self.on_since = None
+                self.socket_error = "Состояние розетки недоступно"
 
     def run(self) -> None:
         def loop():
