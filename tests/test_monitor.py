@@ -6,12 +6,34 @@ from decimal import Decimal
 from pathlib import Path
 
 from radiation_pi.config import Config
-from radiation_pi.monitor import active_network_channel, format_riga_time, monitor_snapshot, prepare_reboot, read_smoke_cache, render_page, station_snapshot, temperature_average
+from radiation_pi.monitor import active_network_channel, control_start_error, format_riga_time, monitor_snapshot, prepare_reboot, read_smoke_cache, render_page, station_snapshot, temperature_average
 from radiation_pi.outbox import Outbox
 from test_emulator import config
 
 
 class MonitorTests(unittest.TestCase):
+    def test_control_error_explains_sensor_failure_and_escapes_text(self):
+        page = control_start_error('датчик <SENSOR> отсутствует', relay_on=False).decode('utf-8')
+        self.assertIn('датчик &lt;SENSOR&gt; отсутствует', page)
+        self.assertIn('Слежение не включено', page)
+        self.assertIn('Розетка выключена', page)
+        self.assertNotIn('<SENSOR>', page)
+        manual = control_start_error('нет датчика', relay_on=True).decode('utf-8')
+        self.assertIn('верхний порог не действует', manual)
+        unknown = control_start_error('нет датчика', relay_on=None).decode('utf-8')
+        self.assertIn('Состояние розетки неизвестно', unknown)
+
+    def test_public_monitor_labels_manual_relay_control(self):
+        snapshot = {"station": {"name": "Pi", "status": "ONLINE"},
+                    "heartbeat": None, "detectors": [], "latest": {},
+                    "temperature_detector_ids": (),
+                    "thermostat": {"enabled": False, "manual_override": True,
+                                   "relay_on": True, "on_below": "17", "off_at": "21"}}
+        page = render_page(snapshot).decode("utf-8")
+        self.assertIn("Ручное управление", page)
+        self.assertIn("Реле: Включено", page)
+        self.assertIn("Pi не применяет температурные пороги", page)
+
     def test_reboot_requires_confirmed_socket_off(self):
         class FakeThermostat:
             def __init__(self, relay_on, error=""):
@@ -28,7 +50,10 @@ class MonitorTests(unittest.TestCase):
         safe = FakeThermostat(False)
         prepare_reboot(safe)
         self.assertTrue(safe.disabled)
-        for relay_on, error in [(None, ""), (True, ""), (False, "plug error")]:
+        safe_with_sensor_error = FakeThermostat(False, "датчик недоступен")
+        prepare_reboot(safe_with_sensor_error)
+        self.assertTrue(safe_with_sensor_error.disabled)
+        for relay_on, error in [(None, ""), (True, "")]:
             unsafe = FakeThermostat(relay_on, error)
             with self.assertRaises(RuntimeError):
                 prepare_reboot(unsafe)

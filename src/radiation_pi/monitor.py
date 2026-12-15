@@ -43,8 +43,24 @@ def prepare_reboot(thermostat: Thermostat) -> None:
     """Stop automation and require confirmed OFF before restarting the Pi."""
     thermostat.set_enabled(False)
     state = thermostat.status()
-    if state["relay_on"] is not False or state["error"]:
+    if state["relay_on"] is not False:
         raise RuntimeError("розетка не подтвердила OFF; перезагрузка отменена")
+
+
+def control_start_error(message: str, *, relay_on: bool | None) -> bytes:
+    """Explain a rejected start without exposing untrusted text as HTML."""
+    socket_note = ("Розетка включена вручную; Pi не управляет ей и верхний порог не действует."
+                   if relay_on is True else "Розетка выключена." if relay_on is False else
+                   "Состояние розетки неизвестно; проверьте её в Smart Life.")
+    return ("<!doctype html><html lang=ru><meta charset=utf-8>"
+            "<meta name=viewport content='width=device-width,initial-scale=1'>"
+            "<title>Слежение не включено</title>"
+            "<style>body{font:18px system-ui;max-width:620px;margin:2rem auto;padding:1rem}</style>"
+            "<h1>Слежение не включено</h1>"
+            f"<p>{html.escape(message)}</p>"
+            "<p>Проверьте оба DS18B20 и заданные пороги.</p>"
+            f"<p>{socket_note}</p>"
+            "<p><a href=/control>Вернуться к управлению</a></p></html>").encode("utf-8")
 
 
 def format_riga_time(value: str | None) -> str:
@@ -297,16 +313,21 @@ def render_page(snapshot: dict) -> bytes:
                      f"{escape(format_riga_time(smoke.get('last_success')))}</p>"
                      f"<small>{escape(smoke_note)}. Это отображение состояния, а не пожарная сигнализация.</small>")
     thermostat = snapshot.get("thermostat") or {}
-    thermostat_status = "Включено" if thermostat.get("enabled") else "Выключено"
+    thermostat_status = ("Ручное управление" if thermostat.get("manual_override") else
+                         "Включено" if thermostat.get("enabled") else "Выключено")
     relay_status = {True: "Включено", False: "Выключено"}.get(thermostat.get("relay_on"), "Неизвестно")
     on_below = escape(thermostat.get("on_below", "16"))
     off_at = escape(thermostat.get("off_at", "18"))
+    thermostat_rule = ("Ручной режим: Pi не применяет температурные пороги к розетке."
+                       if thermostat.get("manual_override") else
+                       f"Включение при средней &lt; {on_below} °C; выключение при ≥ {off_at} °C. "
+                       "Только два свежих показания с меткой «Датчик».")
     thermostat_section = (f"<h2>Слежение за температурой</h2>"
                           f"<p>Режим: {thermostat_status} · Реле: {relay_status}</p>"
-                          f"<p>Включение при средней &lt; {on_below} °C; выключение при ≥ {off_at} °C. "
-                          f"Только два свежих показания с меткой «Датчик».</p>"
+                          f"<p>{thermostat_rule}</p>"
                           f"<p><a class=\"control-button\" href=\"/control\">Управление слежением</a></p>"
-                          f"<small>{escape(thermostat.get('error') or '')}</small>")
+                          f"<small>{escape(thermostat.get('error') or '')} "
+                          f"{escape(thermostat.get('socket_error') or '')}</small>")
     page = f"""<!doctype html>
 <html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="refresh" content="10"><title>Radiation Pi — {escape(station.get('name'))}</title>
@@ -400,10 +421,19 @@ def serve(config: Config, *, port: int = 8765) -> None:
             if self.path == "/control":
                 if not self.require_auth():
                     return
+                thermostat.observe_socket()
                 state = thermostat.status()
-                action = "Выключить слежение" if state["enabled"] else "Включить слежение"
-                mode = "Включено" if state["enabled"] else "Выключено"
+                action = ("Выключить слежение" if state["enabled"] else
+                          "Передать управление Pi" if state["manual_override"] else
+                          "Включить слежение и нагрев")
+                mode = ("Ручное управление" if state["manual_override"] else
+                        "Включено" if state["enabled"] else "Выключено")
                 relay = {True: "Включено", False: "Выключено"}.get(state["relay_on"], "Неизвестно")
+                phase = ("Pi не переключает розетку; верхний порог не действует"
+                         if state["manual_override"] else
+                         "Слежение выключено" if not state["enabled"]
+                         else "Нагрев идёт до верхнего порога" if state["relay_on"] is True
+                         else "Ожидание нижнего порога")
                 on_below = html.escape(state["on_below"])
                 off_at = html.escape(state["off_at"])
                 reboot_ready = reboot_helper_available()
@@ -424,9 +454,13 @@ def serve(config: Config, *, port: int = 8765) -> None:
                         "button,input{font-size:1.1rem;padding:.5rem}label{display:block;margin:.7rem 0}"
                         "input[type=number]{width:7rem}</style>"
                         f"<h1>Слежение за температурой</h1><p>Режим: {mode} · Реле: {relay}</p>"
+                        f"<p>Цикл: {phase}</p>"
                         f"<p>Средняя: {html.escape(state['mean'] or '—')} °C</p>"
                         f"<p>{html.escape(state['error'])}</p>"
+                        f"<p>{html.escape(state['socket_error'])}</p>"
                         f"<p>Включить при средней &lt; {on_below} °C, выключить при ≥ {off_at} °C. "
+                        "При ручном включении режима нагрев начинается сразу, если средняя ниже верхнего порога. "
+                        "После достижения верхнего порога новый цикл начнётся только ниже нижнего. "
                         "Потеря любого датчика останавливает режим. "
                         "Розетка отключается своим таймером не позднее 120 секунд после остановки Pi.</p>"
                         f"<form method=post action=/control><input type=hidden name=csrf value='{csrf_token}'>"
@@ -496,7 +530,13 @@ def serve(config: Config, *, port: int = 8765) -> None:
                 if form.get("action") == ["set_enabled"] and set(form) == {"csrf", "action", "enabled"}:
                     if form.get("enabled") not in (["0"], ["1"]):
                         raise ValueError
-                    thermostat.set_enabled(form["enabled"] == ["1"])
+                    try:
+                        thermostat.set_enabled(form["enabled"] == ["1"])
+                    except ValueError as error:
+                        thermostat.observe_socket()
+                        state = thermostat.status()
+                        self.send_body(control_start_error(str(error), relay_on=state["relay_on"]), status=503)
+                        return
                 elif form.get("action") == ["save_thresholds"] and set(form) == {"csrf", "action", "on_below", "off_at"}:
                     if len(form["on_below"]) != 1 or len(form["off_at"]) != 1:
                         raise ValueError
