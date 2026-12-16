@@ -56,6 +56,26 @@ Current messages use data/pi-tailnet/outbox.sqlite3. The former LAN outbox
 data/pi-postgres/outbox.sqlite3 is kept for historical replay after the network
 change. Its backup is data/pi-postgres/outbox-before-url-change-20261129.sqlite3.
 The older H2 test configuration remains separate.
+
+## Thermostat diagnostics on Pi
+
+When temperature tracking is enabled, every 20-second check appends a JSON line
+to `data/thermostat-log/YYYY-MM-DD.jsonl` (UTC date). Each line contains the UTC
+time, both detector IDs and latest values/sources/ages, rounded mean used by
+the controller, thresholds, previous and observed relay states, desired state,
+command, confirmed state, reason, error, socket countdown, and raw Tuya meter
+DPS 17–20 before and after the command. The DPS values are deliberately kept
+in device units; their scaling has not been verified for this socket. Changes
+to thresholds, manual changes of the socket, and control errors are also logged.
+Only the last 14 days of daily files are retained. The directory is private
+to the `radmon` account and is ignored by Git; no Tuya keys or passwords are
+written. Logging failure is shown on the monitor page but does not interrupt
+relay safety checks. Read recent records with:
+
+```bash
+tail -n 20 ~/radiation-pi/data/thermostat-log/$(date -u +%F).jsonl
+```
+
 ## Manual sends
 
 These commands write data to the configured server, so check the URL and token first:

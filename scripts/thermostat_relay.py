@@ -10,6 +10,13 @@ ROOT = Path(__file__).resolve().parents[1]
 CONFIG = ROOT / "data" / "smartlife.local.json"
 EXPECTED_ID = "bf4185c0089ee64dd9vlln"
 COUNTDOWN_SECONDS = 120
+METER_DPS = ("17", "18", "19", "20")
+
+
+def meter_values(dps):
+    # Keep raw Tuya units: scaling differs between socket models.
+    return {key: dps[key] for key in METER_DPS
+            if type(dps.get(key)) in (int, float)}
 
 
 def read_status(device):
@@ -55,7 +62,9 @@ def main(action):
             raise ValueError("relay did not turn off")
     else:
         after = before
-    print(json.dumps({"relay_on": after["1"], "countdown": after.get("9")}))
+    print(json.dumps({"relay_on": after["1"], "countdown": after.get("9"),
+                      "meter_dps_before": meter_values(before),
+                      "meter_dps_after": meter_values(after)}))
 
 
 if __name__ == "__main__":

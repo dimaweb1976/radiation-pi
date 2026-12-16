@@ -327,7 +327,8 @@ def render_page(snapshot: dict) -> bytes:
                           f"<p>{thermostat_rule}</p>"
                           f"<p><a class=\"control-button\" href=\"/control\">Управление слежением</a></p>"
                           f"<small>{escape(thermostat.get('error') or '')} "
-                          f"{escape(thermostat.get('socket_error') or '')}</small>")
+                          f"{escape(thermostat.get('socket_error') or '')} "
+                          f"{escape(thermostat.get('log_error') or '')}</small>")
     page = f"""<!doctype html>
 <html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="refresh" content="10"><title>Radiation Pi — {escape(station.get('name'))}</title>
@@ -537,6 +538,12 @@ def serve(config: Config, *, port: int = 8765) -> None:
                         state = thermostat.status()
                         self.send_body(control_start_error(str(error), relay_on=state["relay_on"]), status=503)
                         return
+                elif (form.get("action") == ["resume_tracking"]
+                      and set(form) == {"csrf", "action", "expected_relay"}
+                      and host in {f"127.0.0.1:{port}", f"localhost:{port}"}):
+                    if form.get("expected_relay") not in (["0"], ["1"]):
+                        raise ValueError
+                    thermostat.resume_tracking(form["expected_relay"] == ["1"])
                 elif form.get("action") == ["save_thresholds"] and set(form) == {"csrf", "action", "on_below", "off_at"}:
                     if len(form["on_below"]) != 1 or len(form["off_at"]) != 1:
                         raise ValueError
